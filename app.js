@@ -1,0 +1,447 @@
+import * as db from './lib/db.js';
+import * as F from './lib/folders.js';
+import { parseReceipt, isBalanced } from './lib/parse.js';
+import { detectCorners, warp, toBlackWhite, toRGBA, fullCorners } from './lib/scan.js';
+import { readText } from './lib/ocr.js';
+import { exportBackup, importBackup } from './lib/backup.js';
+
+const $ = (s, el = document) => el.querySelector(s);
+const app = $('#app'), dlg = $('#dlg');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const uid = () => crypto.randomUUID();
+const money = (c) => (c < 0 ? '-$' : '$') + (Math.abs(c) / 100).toLocaleString('en-CA', { minimumFractionDigits: 2 });
+const plain = (c) => (c === null || c === undefined ? '' : (c / 100).toFixed(2));
+const cents = (s) => { const v = parseFloat(String(s).replace(/[^\d.-]/g, '')); return Number.isFinite(v) ? Math.round(v * 100) : null; };
+const FIELDS = [['subtotal', '소계'], ['gst', 'GST/HST'], ['pst', 'PST'], ['tip', '팁'], ['total', '합계']];
+const EMOJI = [...'🧾💼🏢🚗⛽🅿️🍽️☕🛒🏠💡📱💻🛠️📦✈️🏨🚌👕💊🏥🐶👶🎓📚🎬🎁💄💇🏋️🏦💳📈❤️⭐📁'.matchAll(/\p{Extended_Pictographic}\uFE0F?/gu)].map((m) => m[0]);
+
+const S = { folders: [], receipts: [], saveTo: null, lastBackup: null };
+const folder = (id) => S.folders.find((f) => f.id === id);
+const receipt = (id) => S.receipts.find((r) => r.id === id);
+const label = (f) => `${f.emoji} ${f.name}`;
+const go = (h) => { if (location.hash === h) render(); else location.hash = h; };
+const needsCheck = (r) => !r.checked && !r.pending && (!r.sure || r.guessed.length > 0 || isBalanced(r) === false);
+
+let toastT;
+function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2800); }
+const oops = (m) => (e) => { console.error(e); toast(e?.name === 'QuotaExceededError' ? '폰 저장 공간이 부족해요' : m); };
+const save = (r) => db.put('receipts', r).catch(oops('저장하지 못했어요'));
+
+/* ---------- 화면 전환 ---------- */
+let cleanup = null;
+function render() {
+  cleanup?.(); cleanup = null;
+  if (dlg.open) dlg.close();
+  const [, v, id] = location.hash.split('/');
+  if (v === 'folders') folderList();
+  else if (v === 'f' && folder(id)) receiptList(id);
+  else if (v === 'r' && receipt(id)) detail(id);
+  else if (v === 'crop' && receipt(id)) crop(id);
+  else camera();
+  scrollTo(0, 0);
+}
+
+/* ---------- 카메라 ---------- */
+function camera() {
+  app.innerHTML = `<section class="cam">
+    <div class="bar"><button class="pill" data-act="saveTo">저장: ${esc(label(folder(S.saveTo)))} ▾</button></div>
+    <div class="view"><video playsinline muted autoplay></video><div class="msg" hidden></div></div>
+    <div class="ctl"><button data-act="album"><i>🖼️</i>앨범</button>
+      <button class="shutter" data-act="shutter" aria-label="촬영" disabled></button>
+      <button data-act="folders"><i>📁</i>폴더</button></div></section>`;
+  const video = $('video'), msg = $('.msg');
+  let stream = null, gone = false, starting = false;
+  const stop = () => { stream?.getTracks().forEach((t) => t.stop()); stream = null; };
+  const start = async () => {
+    if (stream || starting || gone) return;
+    starting = true;
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+      if (gone || document.hidden) { s.getTracks().forEach((t) => t.stop()); return; }
+      stream = s; video.srcObject = s; msg.hidden = true;
+      s.getVideoTracks()[0].onended = () => { stream = null; if (!document.hidden) start(); };
+      await video.play().catch(() => {});
+      const b = $('.shutter'); if (b && !gone) b.disabled = false;
+    } catch (e) {
+      console.error(e);
+      if (gone) return;
+      msg.hidden = false;
+      msg.innerHTML = `카메라를 켤 수 없어요. 권한을 허용하거나 아이폰 기본 카메라로 찍어 주세요.<br><button class="btn" data-act="native">기본 카메라로 찍기</button>`;
+    } finally { starting = false; }
+  };
+  const vis = () => (document.hidden ? stop() : start());
+  document.addEventListener('visibilitychange', vis);
+  cleanup = () => { gone = true; stop(); document.removeEventListener('visibilitychange', vis); };
+  start();
+}
+
+let capturing = false;
+async function capture(src, w, h) {
+  if (capturing) return;
+  if (!w || !h) return toast('카메라가 준비되는 중이에요');
+  capturing = true;
+  try {
+    const k = Math.min(1, 2600 / Math.max(w, h)), c = document.createElement('canvas');
+    c.width = Math.round(w * k); c.height = Math.round(h * k);
+    c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+    $('.view')?.insertAdjacentHTML('beforeend', '<div class="busy">보정하는 중…</div>');
+    await new Promise((r) => setTimeout(r, 30));
+    const found = detectCorners(pixels(c));
+    const made = await scan(c, found.corners);
+    const now = new Date();
+    const r = {
+      id: uid(), folderId: S.saveTo, createdAt: now.getTime(), merchant: '', memo: '',
+      date: new Date(now - now.getTimezoneOffset() * 6e4).toISOString().slice(0, 10),
+      subtotal: null, gst: null, pst: null, tip: null, total: null,
+      guessed: [], edited: [], sure: found.sure, checked: false, pending: true, corners: found.corners, thumb: made.thumb, rev: 0,
+    };
+    await db.putReceipt(r, { scan: made.jpeg, original: await jpeg(c, 0.82) });
+    S.receipts.push(r);
+    readQueue(r.id);
+    go(`#/r/${r.id}`);
+  } catch (e) { oops('사진을 저장하지 못했어요')(e); $('.busy')?.remove(); }
+  finally { capturing = false; }
+}
+
+const pixels = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height);
+const jpeg = (c, q) => new Promise((ok, no) => c.toBlob((b) => (b ? b.arrayBuffer().then(ok, no) : no(new Error('사진 변환 실패'))), 'image/jpeg', q));
+async function scan(canvas, corners) {
+  const bw = toBlackWhite(warp(pixels(canvas), corners));
+  const c = document.createElement('canvas'); c.width = bw.w; c.height = bw.h;
+  c.getContext('2d').putImageData(new ImageData(toRGBA(bw), bw.w, bw.h), 0, 0);
+  const t = document.createElement('canvas'); t.width = 126; t.height = Math.max(1, Math.min(320, Math.round(126 * bw.h / bw.w)));
+  t.getContext('2d').drawImage(c, 0, 0, bw.w, Math.min(bw.h, bw.w * t.height / t.width), 0, 0, t.width, t.height);
+  return { jpeg: await jpeg(c, 0.8), thumb: t.toDataURL('image/jpeg', 0.7) };
+}
+async function fromFile(file) {
+  const url = URL.createObjectURL(file), img = new Image();
+  try { img.src = url; await img.decode(); await capture(img, img.naturalWidth, img.naturalHeight); }
+  catch (e) { oops('이 사진은 열 수 없어요')(e); }
+  finally { URL.revokeObjectURL(url); }
+}
+
+/* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
+let chain = Promise.resolve();
+function readQueue(id) {
+  chain = chain.then(async () => {
+    const r = receipt(id); if (!r) return;
+    const rev = r.rev; let p = null;
+    try {
+      const img = await db.get('images', id);
+      p = parseReceipt(await readText(new Blob([img.scan], { type: 'image/jpeg' })));
+    } catch (e) { console.error(e); }
+    // 그 사이 지웠거나 모서리를 다시 잡았으면 버린다
+    if (receipt(id) !== r || r.rev !== rev) return;
+    if (p) {
+      for (const k of ['subtotal', 'gst', 'pst', 'tip', 'total', 'date', 'merchant']) if (!r.edited.includes(k)) r[k] = p[k];
+      r.guessed = p.guessed.filter((k) => !r.edited.includes(k));
+    } else r.guessed = ['total'];
+    r.pending = false;
+    await save(r);
+    if (location.hash === `#/r/${id}`) fillDetail(r);
+    else if (/^#\/(f|folders)/.test(location.hash) && !dlg.open && !document.activeElement?.matches('input')) render();
+  });
+}
+
+/* ---------- 영수증 상세 ---------- */
+const options = (sel, list = F.flatten(S.folders)) => list.map((f) => `<option value="${esc(f.id)}" ${f.id === sel ? 'selected' : ''}>${'\u2003'.repeat(f.depth)}${esc(label(f))}</option>`).join('');
+
+function detail(id) {
+  const r = receipt(id);
+  app.innerHTML = `<section class="page"><header><button class="icon" data-act="toFolder" aria-label="폴더로">‹</button><h1>영수증</h1><button class="text" data-act="crop">모서리 조정</button></header>
+    <div class="shot" data-act="zoom"><img alt="흑백으로 보정한 영수증"></div>
+    <div id="note"></div>
+    <div class="card money">${FIELDS.map(([k, n]) => `<div data-f="${k}" class="${k === 'total' ? 'tot' : ''}"><label for="i-${k}">${n}</label>${k === 'gst' || k === 'tip' ? `<button class="calc" data-act="calc" data-k="${k}" hidden>계산</button>` : ''}<input id="i-${k}" data-k="${k}" inputmode="decimal" autocomplete="off" placeholder="–"></div>`).join('')}</div>
+    <div class="f"><label for="i-memo">메모 (무슨 지출이었나요?)</label><textarea id="i-memo" data-k="memo" placeholder="예: 고객 점심"></textarea></div>
+    <div class="f"><label for="i-folder">폴더</label><select id="i-folder" data-k="folderId">${options(r.folderId)}</select></div>
+    <div class="row f"><div><label for="i-merchant">가게</label><input id="i-merchant" data-k="merchant" autocomplete="off"></div><div><label for="i-date">날짜</label><input id="i-date" data-k="date" type="date"></div></div>
+    <button class="btn bad" data-act="delReceipt">영수증 삭제</button>
+    <div class="dock"><button class="btn" data-act="cam">다음 영수증 찍기</button></div></section>`;
+  let url, gone = false;
+  db.get('images', id).then((im) => { if (gone || !im) return; url = URL.createObjectURL(new Blob([im.scan], { type: 'image/jpeg' })); $('.shot img').src = url; }).catch(oops('사진을 불러오지 못했어요'));
+  cleanup = () => { gone = true; if (url) URL.revokeObjectURL(url); };
+  fillDetail(r);
+}
+
+function fillDetail(r) {
+  for (const k of ['subtotal', 'gst', 'pst', 'tip', 'total', 'memo', 'merchant', 'date']) {
+    const el = $(`#i-${k}`); if (!el || el === document.activeElement) continue;
+    el.value = FIELDS.some((f) => f[0] === k) ? plain(r[k]) : r[k];
+  }
+  hints(r);
+}
+function hints(r) {
+  for (const [k] of FIELDS) $(`[data-f=${k}]`).classList.toggle('guess', !r.checked && r.guessed.includes(k));
+  $('[data-k=gst].calc').hidden = r.pending || r.gst !== null || calc(r, 'gst') === null;
+  $('[data-k=tip].calc').hidden = r.pending || r.tip !== null || calc(r, 'tip') === null;
+  let m = '';
+  if (r.pending) m = '금액을 읽는 중이에요. 사진은 이미 저장됐어요.';
+  else if (needsCheck(r)) {
+    const a = [];
+    if (!r.sure) a.push('영수증 모서리를 못 찾아 사진 전체를 저장했어요. 위의 ‘모서리 조정’으로 잘라 주세요.');
+    if (r.total === null) a.push('합계를 읽지 못했어요. 직접 입력해 주세요.');
+    else if (r.guessed.some((k) => k !== 'date')) a.push('색칠된 금액은 계산으로 추정한 값이에요. 영수증과 비교해 주세요.');
+    if (isBalanced(r) === false) a.push('소계, 세금, 팁을 더한 값이 합계와 달라요.');
+    if (r.guessed.includes('date')) a.push('날짜를 읽지 못해 오늘로 넣었어요.');
+    m = a.join('<br>') + '<button data-act="checked">확인했어요</button>';
+  }
+  $('#note').innerHTML = m ? `<div class="note">${m}</div>` : '';
+}
+/** GST는 소계의 5%, 팁은 합계에서 나머지를 뺀 값 */
+function calc(r, k) {
+  if (k === 'gst') {
+    if (r.subtotal !== null) return Math.round(r.subtotal * 0.05);
+    return r.total !== null && r.pst === null ? Math.round((r.total - (r.tip || 0)) * 5 / 105) : null;
+  }
+  if (r.subtotal === null || r.total === null) return null;
+  const left = r.total - r.subtotal - (r.gst || 0) - (r.pst || 0);
+  return left > 0 ? left : null;
+}
+function setField(r, k, v) {
+  r[k] = v;
+  if (!r.edited.includes(k)) r.edited.push(k);
+  r.guessed = r.guessed.filter((x) => x !== k);
+  save(r);
+}
+
+/* ---------- 모서리 조정 ---------- */
+async function crop(id) {
+  const r = receipt(id);
+  app.innerHTML = `<section class="crop"><p>네 점을 영수증 모서리에 맞춰 주세요</p><div class="stage"><canvas></canvas><svg><polygon></polygon>${'<circle r="17"></circle>'.repeat(4)}</svg></div>
+    <div class="row"><button class="btn sub" data-c="cancel">취소</button><button class="btn sub" data-c="rotate">↻ 회전</button><button class="btn sub" data-c="full">전체</button></div>
+    <div class="row"><button class="btn" data-c="ok">이대로 자르기</button></div></section>`;
+  let gone = false; const ac = new AbortController();
+  cleanup = () => { gone = true; ac.abort(); };
+  const im = await db.get('images', id).catch(oops('사진을 불러오지 못했어요'));
+  if (gone || !im) return;
+  const url = URL.createObjectURL(new Blob([im.original], { type: 'image/jpeg' })), img = new Image();
+  img.src = url; await img.decode(); URL.revokeObjectURL(url);
+  if (gone) return;
+  const W = img.naturalWidth, H = img.naturalHeight, src = document.createElement('canvas');
+  src.width = W; src.height = H; src.getContext('2d').drawImage(img, 0, 0);
+  const stage = $('.stage'), cv = $('canvas', stage), dots = [...stage.querySelectorAll('circle')], poly = $('polygon', stage);
+  let pts = r.corners.map((p) => ({ ...p })), turn = 0, box, drag = -1;
+
+  // turn: 화면에 보여 줄 때의 90도 회전 횟수. pts는 항상 원본 좌표
+  const toView = ({ x, y }) => { const u = x / W, v = y / H; const [a, b] = [[u, v], [1 - v, u], [1 - u, 1 - v], [v, 1 - u]][turn]; return { x: box.x + a * box.w, y: box.y + b * box.h }; };
+  const toSrc = (X, Y) => { const a = Math.min(1, Math.max(0, (X - box.x) / box.w)), b = Math.min(1, Math.max(0, (Y - box.y) / box.h)); const [u, v] = [[a, b], [b, 1 - a], [1 - a, 1 - b], [1 - b, a]][turn]; return { x: u * (W - 1), y: v * (H - 1) }; };
+  const marks = () => { const v = pts.map(toView); dots.forEach((d, i) => { d.setAttribute('cx', v[i].x); d.setAttribute('cy', v[i].y); }); poly.setAttribute('points', v.map((p) => `${p.x},${p.y}`).join(' ')); };
+  const draw = () => {
+    const b = stage.getBoundingClientRect(), side = turn % 2, iw = side ? H : W, ih = side ? W : H;
+    const k = Math.min((b.width - 24) / iw, (b.height - 24) / ih), dpr = Math.min(3, devicePixelRatio);
+    box = { w: iw * k, h: ih * k }; box.x = (b.width - box.w) / 2; box.y = (b.height - box.h) / 2;
+    cv.width = b.width * dpr; cv.height = b.height * dpr;
+    const g = cv.getContext('2d'); g.scale(dpr, dpr); g.translate(b.width / 2, b.height / 2); g.rotate(turn * Math.PI / 2);
+    g.drawImage(src, -W * k / 2, -H * k / 2, W * k, H * k);
+    marks();
+  };
+  const local = (e) => { const b = stage.getBoundingClientRect(); return [e.clientX - b.left, e.clientY - b.top]; };
+  stage.onpointerdown = (e) => {
+    const [x, y] = local(e), d = pts.map(toView).map((p) => Math.hypot(p.x - x, p.y - y)), m = Math.min(...d);
+    if (m < 60) { drag = d.indexOf(m); stage.setPointerCapture(e.pointerId); }
+  };
+  stage.onpointermove = (e) => { if (drag >= 0) { pts[drag] = toSrc(...local(e)); marks(); } };
+  stage.onpointerup = stage.onpointercancel = () => { drag = -1; };
+  addEventListener('resize', draw, { signal: ac.signal });
+  $('.crop').onclick = async (e) => {
+    const b = e.target.closest('[data-c]'), c = b?.dataset.c;
+    if (c === 'cancel') return history.back();
+    if (c === 'full') { pts = fullCorners(W, H); pts = [...pts.slice(4 - turn), ...pts.slice(0, 4 - turn)]; marks(); }
+    if (c === 'rotate') { turn = (turn + 1) % 4; pts = [pts[3], pts[0], pts[1], pts[2]]; draw(); }
+    if (c === 'ok') {
+      const s = pts.map((p, i) => { const a = pts[(i + 1) % 4], z = pts[(i + 2) % 4]; return Math.sign((a.x - p.x) * (z.y - a.y) - (a.y - p.y) * (z.x - a.x)); });
+      if (s.some((v) => v !== s[0]) || s[0] === 0) return toast('네 점이 서로 엇갈렸어요. 다시 맞춰 주세요');
+      b.disabled = true; b.textContent = '보정하는 중…';
+      await new Promise((ok) => setTimeout(ok, 30));
+      try {
+        const made = await scan(src, pts);
+        const next = { ...r, corners: pts, thumb: made.thumb, sure: true, pending: true, checked: false, rev: r.rev + 1 };
+        await db.putReceipt(next, { scan: made.jpeg, original: im.original });
+        Object.assign(r, next); readQueue(id);
+        if (!gone) history.back();
+      } catch (err) { oops('자르지 못했어요')(err); b.disabled = false; b.textContent = '이대로 자르기'; }
+    }
+  };
+  draw();
+}
+
+/* ---------- 폴더 ---------- */
+let editing = false, query = '';
+const sumText = (t) => [['GST', t.gst], ['PST', t.pst], ['팁', t.tip]].filter((x) => x[1]).map(([n, v]) => `<span>${n} <span class="num">${money(v)}</span></span>`).join('');
+const recRow = (r, where) => `<button class="rec" data-act="open" data-id="${esc(r.id)}"><img src="${esc(r.thumb)}" alt=""><span class="grow"><b>${esc(r.memo.split('\n')[0] || r.merchant || '메모 없음')}</b><span class="muted">${esc([r.date.slice(5).replace('-', '/'), r.memo && r.merchant, where && label(folder(r.folderId))].filter(Boolean).join(' · '))}</span></span><span style="text-align:right"><span class="num">${r.pending ? '읽는 중' : r.total === null ? '–' : money(r.total)}</span>${needsCheck(r) ? '<br><span class="tag">확인 필요</span>' : ''}</span></button>`;
+const newest = (a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt;
+
+function folderList() {
+  app.innerHTML = `<section class="page"><header><h1>폴더</h1><button class="text" data-act="edit">${editing ? '완료' : '편집'}</button><button class="text" data-act="newFolder">+ 새 폴더</button></header>
+    <input type="search" id="q" placeholder="메모, 가게, 금액 검색" aria-label="검색" value="${esc(query)}"><div id="list" style="margin-top:14px"></div>
+    <div class="f"><h2 style="font-size:16px;margin:26px 0 4px">백업</h2><p class="muted" style="margin:0 0 10px">사진은 이 폰에만 있어요. 앱을 지우면 같이 사라지니 가끔 백업해 주세요. ${S.lastBackup ? `마지막 백업: ${esc(new Date(S.lastBackup).toLocaleDateString('ko-KR'))}` : '아직 백업한 적이 없어요.'}</p>
+    <div class="row"><button class="btn sub" data-act="backup">백업 만들기</button><button class="btn sub" data-act="restore">백업 불러오기</button></div></div>
+    <div class="dock"><button class="btn" data-act="cam">영수증 찍기</button></div></section>`;
+  drawList();
+}
+function drawList() {
+  const q = query.trim().toLowerCase();
+  if (q) {
+    const hit = S.receipts.filter((r) => [r.memo, r.merchant, plain(r.total), r.date].join('\n').toLowerCase().includes(q)).sort(newest);
+    $('#list').innerHTML = hit.length ? `<div class="card">${hit.map((r) => recRow(r, true)).join('')}</div>` : '<p class="empty">찾는 영수증이 없어요</p>';
+    return;
+  }
+  $('#list').innerHTML = `<ul class="tree card">${F.flatten(S.folders).map((f) => {
+    const t = F.totals(S.folders, S.receipts, f.id), id = esc(f.id);
+    return `<li style="padding-left:${Math.min(f.depth, 4) * 22}px"><button class="open" data-act="${editing ? 'editFolder' : 'openFolder'}" data-id="${id}"><span class="emoji">${esc(f.emoji)}</span><span class="grow"><b>${esc(f.name)}</b><span class="muted">${t.count}장${f.id === S.saveTo ? ' · <span class="here" style="display:inline">자동 저장 폴더</span>' : ''}</span></span>${editing ? '' : `<span class="num">${money(t.total)}</span>`}</button>${editing ? `<button class="icon" data-act="up" data-id="${id}" aria-label="${esc(f.name)} 위로">▲</button><button class="icon" data-act="down" data-id="${id}" aria-label="${esc(f.name)} 아래로">▼</button>` : ''}</li>`;
+  }).join('')}</ul>${editing ? '<p class="muted">폴더를 누르면 이름, 이모티콘, 위치를 바꿀 수 있어요.</p>' : ''}`;
+}
+
+function receiptList(id) {
+  const f = folder(id), t = F.totals(S.folders, S.receipts, id), subs = F.childrenOf(S.folders, id);
+  const own = S.receipts.filter((r) => r.folderId === id).sort(newest), months = new Map();
+  for (const r of own) { const m = r.date.slice(0, 7); months.set(m, [...(months.get(m) || []), r]); }
+  app.innerHTML = `<section class="page"><header><button class="icon" data-act="upFolder" data-id="${esc(id)}" aria-label="뒤로">‹</button><h1>${esc(label(f))}</h1><button class="text" data-act="editFolder" data-id="${esc(id)}">편집</button></header>
+    <div class="card sum"><span class="muted">${t.count}장${subs.length ? ' (하위 폴더 포함)' : ''}</span><strong class="num">${money(t.total)}</strong><div class="chips muted">${sumText(t)}</div></div>
+    ${subs.length ? `<ul class="tree card">${subs.map((s) => `<li><button class="open" data-act="openFolder" data-id="${esc(s.id)}"><span class="emoji">${esc(s.emoji)}</span><span class="grow"><b>${esc(s.name)}</b></span><span class="num">${money(F.totals(S.folders, S.receipts, s.id).total)}</span></button></li>`).join('')}</ul>` : ''}
+    ${[...months].map(([m, rs]) => `<div class="month"><span>${+m.slice(0, 4)}년 ${+m.slice(5)}월</span><span class="num">${money(rs.reduce((s, r) => s + (r.total || 0), 0))}</span></div><div class="card">${rs.map((r) => recRow(r)).join('')}</div>`).join('')}
+    ${own.length || subs.length ? '' : '<p class="empty">아직 영수증이 없어요.<br>찍으면 여기에 모여요.</p>'}
+    <div class="dock"><button class="btn" data-act="camHere" data-id="${esc(id)}">이 폴더에 찍기</button></div></section>`;
+}
+
+function folderDialog(id) {
+  const f = id ? folder(id) : { name: '', emoji: '📁', parentId: null };
+  const parents = F.flatten(S.folders).filter((p) => !id || F.canMove(S.folders, id, p.id));
+  dlg.innerHTML = `<form><h2>${id ? '폴더 편집' : '새 폴더'}</h2>
+    <label for="d-name">이름</label><input id="d-name" maxlength="40" required autocomplete="off" value="${esc(f.name)}" placeholder="예: 식비">
+    <div class="f"><label>이모티콘</label><div class="emojis">${EMOJI.map((e) => `<button type="button" data-e="${e}" aria-label="${e}">${e}</button>`).join('')}</div>
+    <label for="d-emoji" style="margin-top:10px">다른 이모티콘 직접 입력</label><input id="d-emoji" autocomplete="off" value="${esc(f.emoji)}"></div>
+    <div class="f"><label for="d-parent">위치</label><select id="d-parent"><option value="">맨 위 (독립 폴더)</option>${parents.map((p) => `<option value="${esc(p.id)}" ${p.id === f.parentId ? 'selected' : ''}>${'\u2003'.repeat(p.depth)}${esc(label(p))} 안</option>`).join('')}</select></div>
+    <div class="row"><button type="button" class="btn sub" data-d="close">취소</button><button class="btn">저장</button></div>
+    ${id ? '<button type="button" class="btn bad" data-d="del" style="width:100%;margin-top:6px">폴더 삭제</button>' : ''}</form>`;
+  const em = $('#d-emoji'), mark = () => dlg.querySelectorAll('[data-e]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.e === em.value));
+  mark(); em.oninput = mark;
+  dlg.onclick = async (e) => {
+    const t = e.target.closest('button'); if (!t) return;
+    if (t.dataset.e) { em.value = t.dataset.e; mark(); }
+    if (t.dataset.d === 'close') dlg.close();
+    if (t.dataset.d === 'del') {
+      const res = F.removeFolder(S.folders, id);
+      if (!res) return toast('마지막 폴더는 지울 수 없어요');
+      const moved = S.receipts.filter((r) => r.folderId === id);
+      if (!confirm(`‘${f.name}’ 폴더를 지울까요?${moved.length ? `\n영수증 ${moved.length}장은 ‘${folder(res.target).name}’ 폴더로 옮겨요.` : ''}`)) return;
+      try { await db.saveFolders(res.folders, moved.map((r) => ({ ...r, folderId: res.target }))); } catch (err) { return oops('지우지 못했어요')(err); }
+      moved.forEach((r) => { r.folderId = res.target; });
+      S.folders = res.folders;
+      if (S.saveTo === id) setSaveTo(res.target);
+      dlg.close(); go('#/folders');
+    }
+  };
+  $('form', dlg).onsubmit = async (e) => {
+    e.preventDefault();
+    const name = $('#d-name').value.trim(); if (!name) return toast('폴더 이름을 적어 주세요');
+    const seg = [...new Intl.Segmenter('ko', { granularity: 'grapheme' }).segment(em.value.trim())];
+    const emoji = seg[0]?.segment || '📁', parentId = $('#d-parent').value || null;
+    const next = id
+      ? F.moveTo(S.folders, id, parentId).map((x) => (x.id === id ? { ...x, name, emoji } : x))
+      : [...S.folders, { id: uid(), name, emoji, parentId, order: F.nextOrder(S.folders, parentId) }];
+    if (await commitFolders(next)) { dlg.close(); render(); }
+  };
+  dlg.showModal();
+}
+async function commitFolders(next) {
+  try { await db.saveFolders(next); S.folders = next; return true; } catch (e) { oops('저장하지 못했어요')(e); return false; }
+}
+function setSaveTo(id) { S.saveTo = id; db.setMeta('saveTo', id).catch(oops('설정을 저장하지 못했어요')); }
+
+function saveToDialog() {
+  dlg.innerHTML = `<h2>어느 폴더에 저장할까요?</h2><ul class="tree card">${F.flatten(S.folders).map((f) => `<li style="padding-left:${Math.min(f.depth, 4) * 22}px"><button class="open" data-id="${esc(f.id)}"><span class="emoji">${esc(f.emoji)}</span><span class="grow"><b>${esc(f.name)}</b></span>${f.id === S.saveTo ? '<span class="here">✓</span>' : ''}</button></li>`).join('')}</ul><div class="row" style="margin-top:14px"><button class="btn sub" data-d="close">닫기</button></div>`;
+  dlg.onclick = (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.id) { setSaveTo(b.dataset.id); const p = $('.pill'); if (p) p.textContent = `저장: ${label(folder(S.saveTo))} ▾`; }
+    dlg.close();
+  };
+  dlg.showModal();
+}
+
+/* ---------- 백업 ---------- */
+async function backup(btn) {
+  if (!S.receipts.length) return toast('백업할 영수증이 없어요');
+  btn.disabled = true; btn.textContent = '만드는 중…';
+  try {
+    const blob = await exportBackup(S.folders, S.receipts);
+    const file = new File([blob], `영수증-백업-${new Date().toISOString().slice(0, 10)}.zip`, { type: 'application/zip' });
+    // 아이폰은 누른 직후에만 공유 창을 열 수 있어 한 번 더 누르게 한다
+    dlg.innerHTML = `<h2>백업이 준비됐어요</h2><p class="muted">영수증 ${S.receipts.length}장, ${(blob.size / 1e6).toFixed(1)}MB. ‘파일에 저장’을 고르면 iCloud Drive에 넣을 수 있어요.</p><div class="row"><button class="btn sub" data-d="close">취소</button><button class="btn" data-d="save">저장하기</button></div>`;
+    dlg.onclick = async (e) => {
+      const d = e.target.closest('button')?.dataset.d;
+      if (d === 'close') dlg.close();
+      if (d !== 'save') return;
+      try {
+        if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file] });
+        else { const a = document.createElement('a'), u = URL.createObjectURL(file); a.href = u; a.download = file.name; a.click(); setTimeout(() => URL.revokeObjectURL(u), 6e4); }
+      } catch (err) { if (err.name !== 'AbortError') oops('저장하지 못했어요')(err); return; }
+      S.lastBackup = Date.now(); db.setMeta('lastBackup', S.lastBackup).catch(console.error);
+      dlg.close(); render();
+    };
+    dlg.showModal();
+  } catch (e) { oops('백업을 만들지 못했어요')(e); }
+  finally { btn.disabled = false; btn.textContent = '백업 만들기'; }
+}
+async function restore(file) {
+  toast('불러오는 중…');
+  try {
+    const { added, skipped } = await importBackup(file, S.folders, S.receipts);
+    await load(); render();
+    toast(`${added}장을 불러왔어요${skipped ? ` (이미 있는 ${skipped}장은 그대로)` : ''}`);
+  } catch (e) { await load(); render(); oops(/[가-힣]/.test(e.message) ? e.message : '백업 파일을 읽지 못했어요')(e); }
+}
+
+/* ---------- 버튼과 입력 ---------- */
+const act = {
+  shutter: () => { const v = $('video'); capture(v, v.videoWidth, v.videoHeight); },
+  album: () => $('#pick').click(), native: () => $('#shoot').click(),
+  saveTo: saveToDialog, folders: () => go('#/folders'), cam: () => go('#/'),
+  camHere: (d) => { setSaveTo(d.id); go('#/'); },
+  openFolder: (d) => go(`#/f/${d.id}`), open: (d) => go(`#/r/${d.id}`),
+  upFolder: (d) => { const p = folder(d.id).parentId; go(p ? `#/f/${p}` : '#/folders'); },
+  edit: () => { editing = !editing; folderList(); }, newFolder: () => folderDialog(), editFolder: (d) => folderDialog(d.id),
+  up: async (d) => { if (await commitFolders(F.shift(S.folders, d.id, -1))) drawList(); },
+  down: async (d) => { if (await commitFolders(F.shift(S.folders, d.id, 1))) drawList(); },
+  backup: (d, b) => backup(b), restore: () => $('#restore').click(),
+  zoom: (d, b) => b.classList.toggle('big'),
+  toFolder: () => go(`#/f/${cur().folderId}`), crop: () => go(`#/crop/${cur().id}`),
+  checked: () => { const r = cur(); r.checked = true; save(r); hints(r); },
+  calc: (d) => { const r = cur(), v = calc(r, d.k); if (v === null) return; setField(r, d.k, v); fillDetail(r); },
+  delReceipt: async () => {
+    const r = cur(); if (!confirm('이 영수증을 지울까요? 되돌릴 수 없어요.')) return;
+    try { await db.deleteReceipt(r.id); } catch (e) { return oops('지우지 못했어요')(e); }
+    S.receipts = S.receipts.filter((x) => x !== r); go(`#/f/${r.folderId}`);
+  },
+};
+const cur = () => receipt(location.hash.split('/')[2]);
+app.addEventListener('click', (e) => { const b = e.target.closest('[data-act]'); if (b) act[b.dataset.act](b.dataset, b); });
+app.addEventListener('input', (e) => {
+  const el = e.target;
+  if (el.id === 'q') { query = el.value; return drawList(); }
+  const k = el.dataset.k, r = cur(); if (!k || !r) return;
+  if (k === 'date' && !el.value) return;
+  setField(r, k, FIELDS.some((f) => f[0] === k) ? cents(el.value) : el.value);
+  hints(r);
+});
+app.addEventListener('focusout', (e) => { const r = cur(), k = e.target.dataset?.k; if (r && FIELDS.some((f) => f[0] === k) && e.target.matches('input')) e.target.value = plain(r[k]); });
+for (const id of ['pick', 'shoot']) $('#' + id).onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) fromFile(f); };
+$('#restore').onchange = (e) => { const f = e.target.files[0]; if (f) restore(f).finally(() => { e.target.value = ''; }); };
+
+/* ---------- 시작 ---------- */
+async function load() {
+  [S.folders, S.receipts, S.saveTo, S.lastBackup] = await Promise.all([db.all('folders'), db.all('receipts'), db.getMeta('saveTo'), db.getMeta('lastBackup')]);
+  if (!S.folders.length) {
+    S.folders = [{ id: 'tax', name: '세금보고', emoji: '🧾', parentId: null, order: 0 }, { id: 'home', name: '가계부', emoji: '🏠', parentId: null, order: 1 }];
+    await db.saveFolders(S.folders);
+  }
+  if (!folder(S.saveTo)) S.saveTo = F.flatten(S.folders)[0].id;
+}
+addEventListener('hashchange', render);
+load().then(() => {
+  history.replaceState(null, '', '#/'); // 켤 때는 항상 카메라
+  render();
+  S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
+  navigator.storage?.persist?.().catch(() => {});
+}).catch((e) => { console.error(e); app.innerHTML = '<p class="empty">저장소를 열 수 없어요. 개인정보 보호 모드라면 일반 모드로 열어 주세요.</p>'; });
+navigator.serviceWorker?.register('sw.js').catch(console.error);
