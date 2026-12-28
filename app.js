@@ -1,6 +1,6 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
-import { parseReceipt, isBalanced } from './lib/parse.js';
+import { parseReceipt, isBalanced, sumOf, settleTotal, differsFromPrinted } from './lib/parse.js';
 import { detectCorners, warp, toBlackWhite, toRGBA, fullCorners } from './lib/scan.js';
 import { readText } from './lib/ocr.js';
 import { exportBackup, importBackup } from './lib/backup.js';
@@ -20,7 +20,7 @@ const folder = (id) => S.folders.find((f) => f.id === id);
 const receipt = (id) => S.receipts.find((r) => r.id === id);
 const label = (f) => `${f.emoji} ${f.name}`;
 const go = (h) => { if (location.hash === h) render(); else location.hash = h; };
-const needsCheck = (r) => !r.checked && !r.pending && (!r.sure || r.guessed.length > 0 || isBalanced(r) === false);
+const needsCheck = (r) => !r.checked && !r.pending && (!r.sure || r.guessed.length > 0 || isBalanced(r) === false || differsFromPrinted(r));
 
 let toastT;
 function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2800); }
@@ -134,6 +134,8 @@ function readQueue(id) {
     if (receipt(id) !== r || r.rev !== rev) return;
     if (p) {
       for (const k of ['subtotal', 'gst', 'pst', 'tip', 'total', 'date', 'merchant']) if (!r.edited.includes(k)) r[k] = p[k];
+      r.printed = p.total;
+      if (!r.edited.includes('total')) r.total = settleTotal(r);
       r.guessed = p.guessed.filter((k) => !r.edited.includes(k));
     } else r.guessed = ['total'];
     r.pending = false;
@@ -181,7 +183,8 @@ function hints(r) {
     if (!r.sure) a.push('영수증 모서리를 못 찾아 사진 전체를 저장했어요. 위의 ‘모서리 조정’으로 잘라 주세요.');
     if (r.total === null) a.push('합계를 읽지 못했어요. 직접 입력해 주세요.');
     else if (r.guessed.some((k) => k !== 'date')) a.push('색칠된 금액은 계산으로 추정한 값이에요. 영수증과 비교해 주세요.');
-    if (isBalanced(r) === false) a.push('소계, 세금, 팁을 더한 값이 합계와 달라요.');
+    if (isBalanced(r) === false) a.push(`소계, 세금, 팁을 더하면 ${money(sumOf(r))}인데 합계와 달라요.<button data-act="useSum">합계를 ${money(sumOf(r))}로 바꾸기</button>`);
+    else if (differsFromPrinted(r)) a.push(`영수증에 인쇄된 합계는 ${money(r.printed)}예요. 잘못 읽은 금액이 있는지 봐 주세요.<button data-act="usePrinted">인쇄된 ${money(r.printed)} 쓰기</button>`);
     if (r.guessed.includes('date')) a.push('날짜를 읽지 못해 오늘로 넣었어요.');
     m = a.join('<br>') + '<button data-act="checked">확인했어요</button>';
   }
@@ -201,6 +204,12 @@ function setField(r, k, v) {
   r[k] = v;
   if (!r.edited.includes(k)) r.edited.push(k);
   r.guessed = r.guessed.filter((x) => x !== k);
+  // 소계, 세금, 팁을 고치면 합계도 따라 바뀐다
+  if (['subtotal', 'gst', 'pst', 'tip'].includes(k) && !r.pending && sumOf(r) !== null) {
+    r.total = settleTotal(r);
+    r.guessed = r.guessed.filter((x) => x !== 'total');
+    const el = $('#i-total'); if (el) el.value = plain(r.total);
+  }
   save(r);
 }
 
@@ -407,6 +416,8 @@ const act = {
   zoom: (d, b) => b.classList.toggle('big'),
   toFolder: () => go(`#/f/${cur().folderId}`), crop: () => go(`#/crop/${cur().id}`),
   checked: () => { const r = cur(); r.checked = true; save(r); hints(r); },
+  useSum: () => { const r = cur(); setField(r, 'total', sumOf(r)); fillDetail(r); },
+  usePrinted: () => { const r = cur(); setField(r, 'total', r.printed); fillDetail(r); },
   calc: (d) => { const r = cur(), v = calc(r, d.k); if (v === null) return; setField(r, d.k, v); fillDetail(r); },
   delReceipt: async () => {
     const r = cur(); if (!confirm('이 영수증을 지울까요? 되돌릴 수 없어요.')) return;
