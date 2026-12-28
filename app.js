@@ -1,6 +1,6 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
-import { parseReceipt, isBalanced, sumOf, settleTotal, differsFromPrinted } from './lib/parse.js';
+import { parseReceipt, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted } from './lib/parse.js';
 import { detectCorners, warp, toBlackWhite, toRGBA, fullCorners } from './lib/scan.js';
 import { readText } from './lib/ocr.js';
 import { exportBackup, importBackup } from './lib/backup.js';
@@ -91,7 +91,7 @@ async function capture(src, w, h) {
     const made = await scan(c, found.corners);
     const now = new Date();
     const r = {
-      id: uid(), folderId: S.saveTo, createdAt: now.getTime(), merchant: '', memo: '',
+      id: uid(), folderId: S.saveTo, createdAt: now.getTime(), merchant: '', memo: '', card: '',
       date: new Date(now - now.getTimezoneOffset() * 6e4).toISOString().slice(0, 10),
       subtotal: null, gst: null, pst: null, tip: null, total: null,
       guessed: [], edited: [], sure: found.sure, checked: false, pending: true, corners: found.corners, thumb: made.thumb, rev: 0,
@@ -129,12 +129,13 @@ function readQueue(id) {
     const rev = r.rev; let p = null;
     try {
       const img = await db.get('images', id);
-      p = parseReceipt(await readText(new Blob([img.scan], { type: 'image/jpeg' })));
+      const read = await readText(new Blob([img.scan], { type: 'image/jpeg' }));
+      p = { ...parseReceipt(read.text), card: cardOf(read.cardLines) };
     } catch (e) { console.error(e); }
     // 그 사이 지웠거나 모서리를 다시 잡았으면 버린다
     if (receipt(id) !== r || r.rev !== rev) return;
     if (p) {
-      for (const k of ['subtotal', 'gst', 'pst', 'tip', 'total', 'date', 'merchant']) if (!r.edited.includes(k)) r[k] = p[k];
+      for (const k of ['subtotal', 'gst', 'pst', 'tip', 'total', 'date', 'merchant', 'card']) if (!r.edited.includes(k)) r[k] = p[k];
       r.printed = p.total;
       if (!r.edited.includes('total')) r.total = settleTotal(r);
       r.guessed = p.guessed.filter((k) => !r.edited.includes(k));
@@ -143,6 +144,20 @@ function readQueue(id) {
     await save(r);
     if (location.hash === `#/r/${id}`) fillDetail(r);
     else if (/^#\/(f|folders)/.test(location.hash) && !dlg.open && !document.activeElement?.matches('input')) render();
+  });
+}
+
+/** 카드 기록이 생기기 전에 찍은 영수증에서 카드 번호만 한 번 더 읽는다. 다른 값은 건드리지 않는다. */
+function fillCards() {
+  for (const { id } of S.receipts.filter((r) => r.card === undefined && !r.pending)) chain = chain.then(async () => {
+    const r = receipt(id); if (!r || r.card !== undefined) return;
+    try {
+      const img = await db.get('images', id), read = await readText(new Blob([img.scan], { type: 'image/jpeg' }));
+      if (receipt(id) !== r || r.card !== undefined) return;
+      r.card = cardOf(read.cardLines);
+      await save(r);
+      if (location.hash === `#/r/${id}`) fillDetail(r);
+    } catch (e) { console.error(e); }
   });
 }
 
@@ -158,6 +173,7 @@ function detail(id) {
     <div class="f"><label for="i-memo">메모 (무슨 지출이었나요?)</label><textarea id="i-memo" data-k="memo" placeholder="예: 고객 점심"></textarea></div>
     <div class="f"><label for="i-folder">폴더</label><select id="i-folder" data-k="folderId">${options(r.folderId)}</select></div>
     <div class="row f"><div><label for="i-merchant">가게</label><input id="i-merchant" data-k="merchant" autocomplete="off"></div><div><label for="i-date">날짜</label><input id="i-date" data-k="date" type="date"></div></div>
+    <div class="f"><label for="i-card">카드 뒤 4자리</label><input id="i-card" data-k="card" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="영수증에 없으면 비워 두세요"></div>
     <button class="btn bad" data-act="delReceipt">영수증 삭제</button>
     <div class="dock"><button class="btn" data-act="cam">다음 영수증 찍기</button></div></section>`;
   let url, gone = false;
@@ -167,9 +183,9 @@ function detail(id) {
 }
 
 function fillDetail(r) {
-  for (const k of ['subtotal', 'gst', 'pst', 'tip', 'total', 'memo', 'merchant', 'date']) {
+  for (const k of ['subtotal', 'gst', 'pst', 'tip', 'total', 'memo', 'merchant', 'date', 'card']) {
     const el = $(`#i-${k}`); if (!el || el === document.activeElement) continue;
-    el.value = FIELDS.some((f) => f[0] === k) ? plain(r[k]) : r[k];
+    el.value = FIELDS.some((f) => f[0] === k) ? plain(r[k]) : r[k] ?? '';
   }
   hints(r);
 }
@@ -278,12 +294,12 @@ async function crop(id) {
 /* ---------- 폴더 ---------- */
 let editing = false, query = '';
 const sumText = (t) => [['GST', t.gst], ['PST', t.pst], ['팁', t.tip]].filter((x) => x[1]).map(([n, v]) => `<span>${n} <span class="num">${money(v)}</span></span>`).join('');
-const recRow = (r, where) => `<button class="rec" data-act="open" data-id="${esc(r.id)}"><img src="${esc(r.thumb)}" alt=""><span class="grow"><b>${esc(r.memo.split('\n')[0] || r.merchant || '메모 없음')}</b><span class="muted">${esc([r.date.slice(5).replace('-', '/'), r.memo && r.merchant, where && label(folder(r.folderId))].filter(Boolean).join(' · '))}</span></span><span style="text-align:right"><span class="num">${r.pending ? '읽는 중' : r.total === null ? '–' : money(r.total)}</span>${needsCheck(r) ? '<br><span class="tag">확인 필요</span>' : ''}</span></button>`;
+const recRow = (r, where) => `<button class="rec" data-act="open" data-id="${esc(r.id)}"><img src="${esc(r.thumb)}" alt=""><span class="grow"><b>${esc(r.memo.split('\n')[0] || r.merchant || '메모 없음')}</b><span class="muted">${esc([r.date.slice(5).replace('-', '/'), r.memo && r.merchant, r.card && `카드 ${r.card}`, where && label(folder(r.folderId))].filter(Boolean).join(' · '))}</span></span><span style="text-align:right"><span class="num">${r.pending ? '읽는 중' : r.total === null ? '–' : money(r.total)}</span>${needsCheck(r) ? '<br><span class="tag">확인 필요</span>' : ''}</span></button>`;
 const newest = (a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt;
 
 function folderList() {
   app.innerHTML = `<section class="page"><header><h1>폴더</h1><button class="text" data-act="edit">${editing ? '완료' : '편집'}</button><button class="text" data-act="newFolder">+ 새 폴더</button></header>
-    <input type="search" id="q" placeholder="메모, 가게, 금액 검색" aria-label="검색" value="${esc(query)}"><div id="list" style="margin-top:14px"></div>
+    <input type="search" id="q" placeholder="메모, 가게, 금액, 카드 검색" aria-label="검색" value="${esc(query)}"><div id="list" style="margin-top:14px"></div>
     <div class="f"><h2 style="font-size:16px;margin:26px 0 4px">백업</h2><p class="muted" style="margin:0 0 10px">사진은 이 폰에만 있어요. 앱을 지우면 같이 사라지니 가끔 백업해 주세요. ${S.lastBackup ? `마지막 백업: ${esc(new Date(S.lastBackup).toLocaleDateString('ko-KR'))}` : '아직 백업한 적이 없어요.'}</p>
     <div class="row"><button class="btn sub" data-act="backup">백업 만들기</button><button class="btn sub" data-act="restore">백업 불러오기</button></div></div>
     <div class="dock"><button class="btn" data-act="cam">영수증 찍기</button></div></section>`;
@@ -292,7 +308,7 @@ function folderList() {
 function drawList() {
   const q = query.trim().toLowerCase();
   if (q) {
-    const hit = S.receipts.filter((r) => [r.memo, r.merchant, plain(r.total), r.date].join('\n').toLowerCase().includes(q)).sort(newest);
+    const hit = S.receipts.filter((r) => [r.memo, r.merchant, r.card, plain(r.total), r.date].join('\n').toLowerCase().includes(q)).sort(newest);
     $('#list').innerHTML = hit.length ? `<div class="card">${hit.map((r) => recRow(r, true)).join('')}</div>` : '<p class="empty">찾는 영수증이 없어요</p>';
     return;
   }
@@ -450,7 +466,8 @@ async function restore(file) {
   toast('불러오는 중…');
   try {
     const { added, skipped } = await importBackup(file, S.folders, S.receipts);
-    await load(); render();
+    await load(); render(); fillCards();
+    S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
     toast(`${added}장을 불러왔어요${skipped ? ` (이미 있는 ${skipped}장은 그대로)` : ''}`);
   } catch (e) { await load(); render(); oops(/[가-힣]/.test(e.message) ? e.message : '백업 파일을 읽지 못했어요')(e); }
 }
@@ -487,6 +504,7 @@ app.addEventListener('input', (e) => {
   if (el.id === 'q') { query = el.value; return drawList(); }
   const k = el.dataset.k, r = cur(); if (!k || !r) return;
   if (k === 'date' && !el.value) return;
+  if (k === 'card') el.value = el.value.replace(/\D/g, '').slice(0, 4);
   setField(r, k, FIELDS.some((f) => f[0] === k) ? cents(el.value) : el.value);
   hints(r);
 });
@@ -508,6 +526,7 @@ load().then(() => {
   history.replaceState(null, '', '#/'); // 켤 때는 항상 카메라
   render();
   S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
+  fillCards();
   navigator.storage?.persist?.().catch(() => {});
 }).catch((e) => { console.error(e); app.innerHTML = '<p class="empty">저장소를 열 수 없어요. 개인정보 보호 모드라면 일반 모드로 열어 주세요.</p>'; });
 navigator.serviceWorker?.register('sw.js').catch(console.error);
