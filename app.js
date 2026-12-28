@@ -4,6 +4,7 @@ import { parseReceipt, isBalanced, sumOf, settleTotal, differsFromPrinted } from
 import { detectCorners, warp, toBlackWhite, toRGBA, fullCorners } from './lib/scan.js';
 import { readText } from './lib/ocr.js';
 import { exportBackup, importBackup } from './lib/backup.js';
+import { periods, byDate, imageFiles, pdfFile } from './lib/share.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const app = $('#app'), dlg = $('#dlg');
@@ -305,7 +306,7 @@ function receiptList(id) {
   const f = folder(id), t = F.totals(S.folders, S.receipts, id), subs = F.childrenOf(S.folders, id);
   const own = S.receipts.filter((r) => r.folderId === id).sort(newest), months = new Map();
   for (const r of own) { const m = r.date.slice(0, 7); months.set(m, [...(months.get(m) || []), r]); }
-  app.innerHTML = `<section class="page"><header><button class="icon" data-act="upFolder" data-id="${esc(id)}" aria-label="뒤로">‹</button><h1>${esc(label(f))}</h1><button class="text" data-act="editFolder" data-id="${esc(id)}">편집</button></header>
+  app.innerHTML = `<section class="page"><header><button class="icon" data-act="upFolder" data-id="${esc(id)}" aria-label="뒤로">‹</button><h1>${esc(label(f))}</h1><button class="text" data-act="export" data-id="${esc(id)}">내보내기</button><button class="text" data-act="editFolder" data-id="${esc(id)}">편집</button></header>
     <div class="card sum"><span class="muted">${t.count}장${subs.length ? ' (하위 폴더 포함)' : ''}</span><strong class="num">${money(t.total)}</strong><div class="chips muted">${sumText(t)}</div></div>
     ${subs.length ? `<ul class="tree card">${subs.map((s) => `<li><button class="open" data-act="openFolder" data-id="${esc(s.id)}"><span class="emoji">${esc(s.emoji)}</span><span class="grow"><b>${esc(s.name)}</b></span><span class="num">${money(F.totals(S.folders, S.receipts, s.id).total)}</span></button></li>`).join('')}</ul>` : ''}
     ${[...months].map(([m, rs]) => `<div class="month"><span>${+m.slice(0, 4)}년 ${+m.slice(5)}월</span><span class="num">${money(rs.reduce((s, r) => s + (r.total || 0), 0))}</span></div><div class="card">${rs.map((r) => recRow(r)).join('')}</div>`).join('')}
@@ -368,6 +369,70 @@ function saveToDialog() {
   dlg.showModal();
 }
 
+/* ---------- 내보내기 ---------- */
+/** 완성된 파일을 공유 창으로 넘긴다. 아이폰은 누른 직후에만 공유 창을 열 수 있어 버튼을 한 번 더 누르게 한다. */
+function handOff(files, title, text, onDone, batch = files.length) {
+  const mb = files.reduce((n, f) => n + f.size, 0) / 1e6, groups = [];
+  for (let i = 0; i < files.length; i += batch) groups.push(files.slice(i, i + batch));
+  const sent = new Set();
+  dlg.innerHTML = `<h2>${esc(title)}</h2><p class="muted">${esc(text)}</p><p class="muted">크기: ${mb.toFixed(1)}MB${mb > 20 ? '. 이메일로는 너무 클 수 있으니 기간을 나누거나 ‘파일에 저장’을 이용해 주세요.' : ''}</p>
+    ${groups.map((g, i) => `<button class="btn" data-g="${i}" style="width:100%;margin-top:8px">${groups.length > 1 ? `${i * batch + 1}~${i * batch + g.length}번째 ` : ''}저장 또는 보내기</button>`).join('')}
+    <button class="btn sub" data-d="close" style="width:100%;margin-top:8px">닫기</button>`;
+  dlg.onclick = async (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.d === 'close') return dlg.close();
+    const g = groups[b.dataset.g]; if (!g) return;
+    try {
+      if (navigator.canShare?.({ files: g })) await navigator.share({ files: g });
+      else for (const f of g) {
+        const a = document.createElement('a'), u = URL.createObjectURL(f); a.href = u; a.download = f.name; a.click();
+        setTimeout(() => URL.revokeObjectURL(u), 6e4); await new Promise((r) => setTimeout(r, 150));
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      console.error(err);
+      if (g.length > 20) { toast('한 번에 보내기엔 많아서 20장씩 나눴어요'); return handOff(files, title, text, onDone, 20); }
+      return toast('보내지 못했어요. 다시 눌러 주세요');
+    }
+    sent.add(b.dataset.g); b.textContent = '✓ ' + b.textContent.replace('✓ ', '');
+    if (sent.size === groups.length) { dlg.close(); onDone?.(); }
+  };
+  if (!dlg.open) dlg.showModal();
+}
+
+function exportDialog(id) {
+  const f = folder(id), ids = F.withDescendants(S.folders, id), list = S.receipts.filter((r) => ids.includes(r.folderId)).sort(byDate);
+  if (!list.length) return toast('내보낼 영수증이 없어요');
+  dlg.innerHTML = `<form><h2>${esc(label(f))} 내보내기</h2>
+    <label for="x-when">기간</label><select id="x-when">${periods(list).map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}</select>
+    <div class="f kinds"><label><input type="radio" name="kind" value="pdf" checked><span><b>PDF</b><span class="muted" data-n="pdf"></span></span></label>
+    <label><input type="radio" name="kind" value="img"><span><b>개별 이미지</b><span class="muted" data-n="img"></span></span></label></div>
+    <p class="note" id="x-warn" hidden></p>
+    <div class="row"><button type="button" class="btn sub" data-d="close">취소</button><button class="btn" id="x-go">만들기</button></div></form>`;
+  const picked = () => list.filter((r) => r.date.startsWith($('#x-when').value));
+  const show = () => {
+    const p = picked(), n = p.filter((r) => needsCheck(r) || r.pending).length;
+    $('[data-n=pdf]').textContent = `${p.length}장을 파일 1개로, 금액과 메모 포함`;
+    $('[data-n=img]').textContent = `영수증마다 따로, 이미지 ${p.length}개`;
+    $('#x-warn').hidden = !n; $('#x-warn').textContent = `아직 확인하지 않은 영수증이 ${n}장 있어요.`;
+  };
+  $('#x-when').onchange = show; show();
+  dlg.onclick = (e) => { if (e.target.closest('[data-d=close]')) dlg.close(); };
+  $('form', dlg).onsubmit = async (e) => {
+    e.preventDefault();
+    const p = picked(), kind = $('[name=kind]:checked').value, go = $('#x-go'), form = e.target;
+    const step = (i) => { go.textContent = `${i} / ${p.length}`; }; go.disabled = true;
+    try {
+      const when = $('#x-when').selectedOptions[0].textContent;
+      const files = kind === 'pdf' ? [await pdfFile(`${f.name} ${when}`, p, money, step)] : await imageFiles(p, step);
+      if (!dlg.open || !form.isConnected) return; // 만드는 동안 닫았다
+      handOff(files, kind === 'pdf' ? 'PDF가 준비됐어요' : `이미지 ${files.length}개가 준비됐어요`,
+        kind === 'pdf' ? '메일로 보내거나 ‘파일에 저장’을 고를 수 있어요.' : '메일로 보내거나, ‘이미지 저장’을 고르면 사진 앱에 한 장씩 들어가요.');
+    } catch (err) { oops('내보내지 못했어요')(err); if (go.isConnected) { go.disabled = false; go.textContent = '만들기'; } }
+  };
+  dlg.showModal();
+}
+
 /* ---------- 백업 ---------- */
 async function backup(btn) {
   if (!S.receipts.length) return toast('백업할 영수증이 없어요');
@@ -375,20 +440,9 @@ async function backup(btn) {
   try {
     const blob = await exportBackup(S.folders, S.receipts);
     const file = new File([blob], `영수증-백업-${new Date().toISOString().slice(0, 10)}.zip`, { type: 'application/zip' });
-    // 아이폰은 누른 직후에만 공유 창을 열 수 있어 한 번 더 누르게 한다
-    dlg.innerHTML = `<h2>백업이 준비됐어요</h2><p class="muted">영수증 ${S.receipts.length}장, ${(blob.size / 1e6).toFixed(1)}MB. ‘파일에 저장’을 고르면 iCloud Drive에 넣을 수 있어요.</p><div class="row"><button class="btn sub" data-d="close">취소</button><button class="btn" data-d="save">저장하기</button></div>`;
-    dlg.onclick = async (e) => {
-      const d = e.target.closest('button')?.dataset.d;
-      if (d === 'close') dlg.close();
-      if (d !== 'save') return;
-      try {
-        if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file] });
-        else { const a = document.createElement('a'), u = URL.createObjectURL(file); a.href = u; a.download = file.name; a.click(); setTimeout(() => URL.revokeObjectURL(u), 6e4); }
-      } catch (err) { if (err.name !== 'AbortError') oops('저장하지 못했어요')(err); return; }
-      S.lastBackup = Date.now(); db.setMeta('lastBackup', S.lastBackup).catch(console.error);
-      dlg.close(); render();
-    };
-    dlg.showModal();
+    handOff([file], '백업이 준비됐어요', `영수증 ${S.receipts.length}장. ‘파일에 저장’을 고르면 iCloud Drive에 넣을 수 있어요.`, () => {
+      S.lastBackup = Date.now(); db.setMeta('lastBackup', S.lastBackup).catch(console.error); render();
+    });
   } catch (e) { oops('백업을 만들지 못했어요')(e); }
   finally { btn.disabled = false; btn.textContent = '백업 만들기'; }
 }
@@ -412,6 +466,7 @@ const act = {
   edit: () => { editing = !editing; folderList(); }, newFolder: () => folderDialog(), editFolder: (d) => folderDialog(d.id),
   up: async (d) => { if (await commitFolders(F.shift(S.folders, d.id, -1))) drawList(); },
   down: async (d) => { if (await commitFolders(F.shift(S.folders, d.id, 1))) drawList(); },
+  export: (d) => exportDialog(d.id),
   backup: (d, b) => backup(b), restore: () => $('#restore').click(),
   zoom: (d, b) => b.classList.toggle('big'),
   toFolder: () => go(`#/f/${cur().folderId}`), crop: () => go(`#/crop/${cur().id}`),
