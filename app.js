@@ -1,6 +1,6 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
-import { parseReceipt, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted } from './lib/parse.js';
+import { mergeReads, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted } from './lib/parse.js';
 import { detectCorners, warp, toBlackWhite, toRGBA, fullCorners } from './lib/scan.js';
 import { readText } from './lib/ocr.js';
 import { exportBackup, importBackup } from './lib/backup.js';
@@ -123,14 +123,36 @@ async function fromFile(file) {
 
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
+const READ_V = 2; // 읽는 방식이 좋아지면 올린다. 합계를 못 읽었던 영수증을 자동으로 다시 읽는다
+/** 모서리를 못 찾았던 사진은 모서리부터 다시 찾고, 금액을 다시 읽는다. 직접 고친 값은 그대로 둔다. */
+function reread(id) {
+  const r = receipt(id); r.pending = true; r.checked = false;
+  const rev = ++r.rev;
+  chain = chain.then(async () => {
+    if (receipt(id) !== r || r.rev !== rev || r.sure) return;
+    try {
+      const im = await db.get('images', id), url = URL.createObjectURL(new Blob([im.original], { type: 'image/jpeg' })), img = new Image();
+      try { img.src = url; await img.decode(); } finally { URL.revokeObjectURL(url); }
+      const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight; c.getContext('2d').drawImage(img, 0, 0);
+      const found = detectCorners(pixels(c)); if (!found.sure) return;
+      const made = await scan(c, found.corners);
+      if (receipt(id) !== r || r.rev !== rev) return;
+      const next = { ...r, corners: found.corners, sure: true, thumb: made.thumb };
+      await db.putReceipt(next, { scan: made.jpeg, original: im.original });
+      Object.assign(r, { corners: next.corners, sure: true, thumb: next.thumb });
+      if (location.hash === `#/r/${id}`) showScan(id);
+    } catch (e) { console.error(e); }
+  });
+  readQueue(id);
+}
 function readQueue(id) {
   chain = chain.then(async () => {
     const r = receipt(id); if (!r) return;
     const rev = r.rev; let p = null;
     try {
       const img = await db.get('images', id);
-      const read = await readText(new Blob([img.scan], { type: 'image/jpeg' }));
-      p = { ...parseReceipt(read.text), card: cardOf(read.cardLines) };
+      const read = await readText(new Blob([img.scan], { type: 'image/jpeg' }), readScore);
+      p = { ...mergeReads(read.texts), card: cardOf(read.cardLines) };
     } catch (e) { console.error(e); }
     // 그 사이 지웠거나 모서리를 다시 잡았으면 버린다
     if (receipt(id) !== r || r.rev !== rev) return;
@@ -139,11 +161,12 @@ function readQueue(id) {
       r.printed = p.total;
       if (!r.edited.includes('total')) r.total = settleTotal(r);
       r.guessed = p.guessed.filter((k) => !r.edited.includes(k));
-    } else r.guessed = ['total'];
-    r.pending = false;
+    } else if (r.total === null) r.guessed = ['total'];
+    r.pending = false; r.readV = READ_V;
     await save(r);
     if (location.hash === `#/r/${id}`) fillDetail(r);
-    else if (/^#\/(f|folders)/.test(location.hash) && !dlg.open && !document.activeElement?.matches('input')) render();
+    else if (location.hash === '#/folders') drawList(); // 검색 중이어도 입력 칸은 그대로
+    else if (location.hash.startsWith('#/f/') && !dlg.open) { const y = scrollY; render(); scrollTo(0, y); }
   });
 }
 
@@ -164,6 +187,15 @@ function fillCards() {
 /* ---------- 영수증 상세 ---------- */
 const options = (sel, list = F.flatten(S.folders)) => list.map((f) => `<option value="${esc(f.id)}" ${f.id === sel ? 'selected' : ''}>${'\u2003'.repeat(f.depth)}${esc(label(f))}</option>`).join('');
 
+let scanUrl = null;
+function showScan(id) {
+  db.get('images', id).then((im) => {
+    const el = $('.shot img'); if (!im || !el || location.hash !== `#/r/${id}`) return;
+    if (scanUrl) URL.revokeObjectURL(scanUrl);
+    el.src = scanUrl = URL.createObjectURL(new Blob([im.scan], { type: 'image/jpeg' }));
+  }).catch(oops('사진을 불러오지 못했어요'));
+}
+
 function detail(id) {
   const r = receipt(id);
   app.innerHTML = `<section class="page"><header><button class="icon" data-act="toFolder" aria-label="폴더로">‹</button><h1>영수증</h1><button class="text" data-act="crop">모서리 조정</button></header>
@@ -176,9 +208,8 @@ function detail(id) {
     <div class="f"><label for="i-card">카드 뒤 4자리</label><input id="i-card" data-k="card" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="영수증에 없으면 비워 두세요"></div>
     <button class="btn bad" data-act="delReceipt">영수증 삭제</button>
     <div class="dock"><button class="btn" data-act="cam">다음 영수증 찍기</button></div></section>`;
-  let url, gone = false;
-  db.get('images', id).then((im) => { if (gone || !im) return; url = URL.createObjectURL(new Blob([im.scan], { type: 'image/jpeg' })); $('.shot img').src = url; }).catch(oops('사진을 불러오지 못했어요'));
-  cleanup = () => { gone = true; if (url) URL.revokeObjectURL(url); };
+  cleanup = () => { if (scanUrl) URL.revokeObjectURL(scanUrl); scanUrl = null; };
+  showScan(id);
   fillDetail(r);
 }
 
@@ -198,7 +229,7 @@ function hints(r) {
   else if (needsCheck(r)) {
     const a = [];
     if (!r.sure) a.push('영수증 모서리를 못 찾아 사진 전체를 저장했어요. 위의 ‘모서리 조정’으로 잘라 주세요.');
-    if (r.total === null) a.push('합계를 읽지 못했어요. 직접 입력해 주세요.');
+    if (r.total === null) a.push('합계를 읽지 못했어요. 영수증이 화면에 꽉 차게, 밝은 곳에서 찍으면 잘 읽혀요.<button data-act="reread">다시 읽기</button>');
     else if (r.guessed.some((k) => k !== 'date')) a.push('색칠된 금액은 계산으로 추정한 값이에요. 영수증과 비교해 주세요.');
     if (isBalanced(r) === false) a.push(`소계, 세금, 팁을 더하면 ${money(sumOf(r))}인데 합계와 달라요.<button data-act="useSum">합계를 ${money(sumOf(r))}로 바꾸기</button>`);
     else if (differsFromPrinted(r)) a.push(`영수증에 인쇄된 합계는 ${money(r.printed)}예요. 잘못 읽은 금액이 있는지 봐 주세요.<button data-act="usePrinted">인쇄된 ${money(r.printed)} 쓰기</button>`);
@@ -488,6 +519,7 @@ const act = {
   zoom: (d, b) => b.classList.toggle('big'),
   toFolder: () => go(`#/f/${cur().folderId}`), crop: () => go(`#/crop/${cur().id}`),
   checked: () => { const r = cur(); r.checked = true; save(r); hints(r); },
+  reread: () => { const r = cur(); reread(r.id); fillDetail(r); },
   useSum: () => { const r = cur(); setField(r, 'total', sumOf(r)); fillDetail(r); },
   usePrinted: () => { const r = cur(); setField(r, 'total', r.printed); fillDetail(r); },
   calc: (d) => { const r = cur(), v = calc(r, d.k); if (v === null) return; setField(r, d.k, v); fillDetail(r); },
@@ -526,6 +558,7 @@ load().then(() => {
   history.replaceState(null, '', '#/'); // 켤 때는 항상 카메라
   render();
   S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
+  S.receipts.filter((r) => !r.pending && r.total === null && (r.readV || 1) < READ_V).forEach((r) => reread(r.id));
   fillCards();
   navigator.storage?.persist?.().catch(() => {});
 }).catch((e) => { console.error(e); app.innerHTML = '<p class="empty">저장소를 열 수 없어요. 개인정보 보호 모드라면 일반 모드로 열어 주세요.</p>'; });
