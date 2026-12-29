@@ -24,6 +24,21 @@ const label = (f) => `${f.emoji} ${f.name}`;
 const go = (h) => { if (location.hash === h) render(); else location.hash = h; };
 const needsCheck = (r) => !r.checked && !r.pending && (!r.sure || r.guessed.length > 0 || isBalanced(r) === false || differsFromPrinted(r));
 
+const ICONS = {
+  cam: '<path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h1.7l1.3-2h7l1.3 2h1.7A2.5 2.5 0 0 1 21 8.5v8a2.5 2.5 0 0 1-2.500 2.500h-13A2.500 2.500 0 0 1 3 16.500z"/><circle cx="12" cy="12.300" r="3.700"/>',
+  album: '<rect x="3.500" y="4.500" width="17" height="15" rx="2.500"/><circle cx="9" cy="9.800" r="1.600"/><path d="m4 17 5-4.200 3.600 3 3-2.400 4.900 4"/>',
+  folder: '<path d="M3.500 7a2 2 0 0 1 2-2h3.600l2 2.300h7.400a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
+  back: '<path d="m14.500 5-7 7 7 7"/>', down: '<path d="m6 9.500 6 6 6-6"/>', up: '<path d="m6 14.500 6-6 6 6"/>', search: '<circle cx="10.800" cy="10.800" r="6.300"/><path d="m15.500 15.500 4.500 4.500"/>',
+};
+const icon = (n, size = 26) => `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
+const backBtn = (what, name, id = '') => `<button class="icon back" data-act="${what}" data-id="${esc(id)}" aria-label="${name}">${icon('back')}</button>`;
+const saveInto = () => `<span>${esc(label(folder(S.saveTo)))}에 저장</span>${icon('down', 18)}`;
+/** 모든 화면 아래에 있는 막대. here: 이 폴더에 저장하며 찍는다 */
+const dock = (caption, here = '') => `<nav class="dock"><div>
+    <button data-act="${here ? 'albumHere' : 'album'}" data-id="${esc(here)}">${icon('album')}앨범</button>
+    <button class="snap" data-act="${here ? 'camHere' : 'native'}" data-id="${esc(here)}"><i>${icon('cam', 32)}</i><span>${esc(caption)}</span></button>
+    <button data-act="folders">${icon('folder')}폴더</button></div></nav>`;
+
 let toastT;
 function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2800); }
 const oops = (m) => (e) => { console.error(e); toast(e?.name === 'QuotaExceededError' ? '폰 저장 공간이 부족해요' : m); };
@@ -45,24 +60,27 @@ function render() {
 }
 
 /* ---------- 첫 화면 ---------- */
-// 아이폰 기본 카메라는 버튼을 눌러야만 열 수 있어서, 첫 화면은 큰 버튼 하나로 둔다
+// 아이폰 기본 카메라는 버튼을 눌러야만 열 수 있어서, 찍기 버튼을 아래 가운데에 둔다
 function home() {
-  app.innerHTML = `<section class="cam home">
-    <div class="bar"><button class="pill" data-act="saveTo">저장: ${esc(label(folder(S.saveTo)))} ▾</button></div>
-    <div class="view"><button class="snap" data-act="native"><i>📷</i>영수증 찍기</button><p class="muted">영수증이 화면에 꽉 차게 찍어 주세요</p></div>
-    <div class="ctl"><button data-act="album"><i>🖼️</i>앨범</button>
-      <button data-act="quick"><i>⚡</i>빠르게 찍기</button>
-      <button data-act="folders"><i>📁</i>폴더</button></div></section>`;
+  app.innerHTML = `<section class="page home"><header><button class="pill" data-act="saveTo">${saveInto()}</button><button class="text" data-act="quick">빠르게 찍기</button><button class="icon" data-act="search" aria-label="영수증 찾기">${icon('search')}</button></header>
+    <div id="recent"></div>${dock('영수증 찍기')}</section>`;
+  drawHome();
+}
+function drawHome() {
+  const now = new Date(), m = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const spent = S.receipts.filter((r) => r.date.startsWith(m)).reduce((n, r) => n + (r.total || 0), 0), list = [...S.receipts].sort(newest).slice(0, 5);
+  $('#recent').innerHTML = `<div class="sum"><span class="muted">${now.getMonth() + 1}월에 쓴 돈</span><strong class="num">${money(spent)}</strong></div>
+    ${list.length ? `<h2>최근 영수증</h2><div class="list">${list.map((r) => recRow(r)).join('')}</div>` : '<p class="empty">아직 영수증이 없어요.<br>아래 버튼으로 첫 영수증을 찍어 보세요.</p>'}`;
 }
 
 /* ---------- 앱 카메라 (빠르게 찍기) ---------- */
 function camera() {
   app.innerHTML = `<section class="cam">
-    <div class="bar"><button class="pill" data-act="cam" aria-label="처음으로">‹</button><button class="pill" data-act="saveTo">저장: ${esc(label(folder(S.saveTo)))} ▾</button></div>
+    <div class="bar"><button class="pill" data-act="cam" aria-label="처음으로">${icon('back', 22)}</button><button class="pill" data-act="saveTo">${saveInto()}</button></div>
     <div class="view"><video playsinline muted autoplay></video><div class="msg" hidden></div></div>
-    <div class="ctl"><button data-act="album"><i>🖼️</i>앨범</button>
+    <div class="ctl"><button data-act="album">${icon('album')}앨범</button>
       <button class="shutter" data-act="shutter" aria-label="촬영" disabled></button>
-      <button data-act="folders"><i>📁</i>폴더</button></div></section>`;
+      <button data-act="folders">${icon('folder')}폴더</button></div></section>`;
   const video = $('video'), msg = $('.msg');
   let stream = null, gone = false, starting = false;
   const stop = () => { stream?.getTracks().forEach((t) => t.stop()); stream = null; };
@@ -187,6 +205,7 @@ function readQueue(id) {
 }
 function refresh(id) {
   if (location.hash === `#/r/${id}`) fillDetail(receipt(id));
+  else if ($('#recent')) drawHome();
   else if (location.hash === '#/folders') drawList(); // 검색 중이어도 입력 칸은 그대로
   else if (location.hash.startsWith('#/f/') && !dlg.open) { const y = scrollY; render(); scrollTo(0, y); }
 }
@@ -254,17 +273,19 @@ function showScan(id) {
 
 function detail(id) {
   const r = receipt(id);
-  app.innerHTML = `<section class="page"><header><button class="icon" data-act="toFolder" aria-label="폴더로">‹</button><h1>영수증</h1><button class="text" data-act="crop">모서리 조정</button></header>
+  app.innerHTML = `<section class="page"><header>${backBtn('toFolder', '폴더로')}<h1>영수증</h1><button class="text" data-act="crop">모서리 조정</button></header>
     <div class="shot" data-act="zoom"><img alt="흑백으로 보정한 영수증"></div>
     <div id="note"></div>
-    <div class="card money">${FIELDS.map(([k, n]) => `<div data-f="${k}" class="${k === 'total' ? 'tot' : ''}"><label for="i-${k}">${n}</label>${k === 'gst' || k === 'tip' ? `<button class="calc" data-act="calc" data-k="${k}" hidden>계산</button>` : ''}<input id="i-${k}" data-k="${k}" inputmode="decimal" autocomplete="off" placeholder="–"></div>`).join('')}</div>
-    <div class="f"><label id="cat-l">카테고리</label><div class="cats" role="group" aria-labelledby="cat-l">${CATS.map((c) => `<button data-act="setCat" data-c="${c.id}" aria-pressed="false">${c.emoji} ${c.name}</button>`).join('')}</div></div>
+    <div class="money"><p class="muted" id="who"></p>
+      <div data-f="total" class="tot"><label for="i-total">합계</label><b aria-hidden="true">$</b><input id="i-total" data-k="total" inputmode="decimal" autocomplete="off" placeholder="–"></div>
+      ${FIELDS.filter(([k]) => k !== 'total').map(([k, n]) => `<div data-f="${k}"><label for="i-${k}">${n}</label>${k === 'gst' || k === 'tip' ? `<button class="calc" data-act="calc" data-k="${k}" hidden>계산</button>` : ''}<input id="i-${k}" data-k="${k}" inputmode="decimal" autocomplete="off" placeholder="–"></div>`).join('')}</div>
+    <div class="f"><label id="cat-l">카테고리</label><div class="cats" role="group" aria-labelledby="cat-l">${CATS.map((c) => `<button data-act="setCat" data-c="${c.id}" aria-pressed="false">${c.name}</button>`).join('')}</div></div>
     <div class="f"><label for="i-memo">메모 (무슨 지출이었나요?)</label><textarea id="i-memo" data-k="memo" placeholder="예: 고객 점심"></textarea></div>
     <div class="f"><label for="i-folder">폴더</label><select id="i-folder" data-k="folderId">${options(r.folderId)}</select></div>
     <div class="row f"><div><label for="i-merchant">가게</label><input id="i-merchant" data-k="merchant" autocomplete="off"></div><div><label for="i-date">날짜</label><input id="i-date" data-k="date" type="date"></div></div>
     <div class="f"><label for="i-card">카드 뒤 4자리</label><input id="i-card" data-k="card" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="영수증에 없으면 비워 두세요"></div>
     <button class="btn bad" data-act="delReceipt">영수증 삭제</button>
-    <div class="dock"><button class="btn" data-act="native">다음 영수증 찍기 · ${esc(label(folder(S.saveTo)))}</button></div></section>`;
+    ${dock(`${folder(S.saveTo).name}에 찍기`)}</section>`;
   cleanup = () => { if (scanUrl) URL.revokeObjectURL(scanUrl); scanUrl = null; };
   showScan(id);
   fillDetail(r);
@@ -279,7 +300,9 @@ function fillDetail(r) {
   $('#cat-l').textContent = r.pending || r.cat ? '카테고리' : '카테고리를 골라 주세요';
   hints(r);
 }
+const day = (r) => `${+r.date.slice(5, 7)}월 ${+r.date.slice(8, 10)}일`;
 function hints(r) {
+  $('#who').textContent = [r.merchant, day(r)].filter(Boolean).join(', ');
   for (const [k] of FIELDS) $(`[data-f=${k}]`).classList.toggle('guess', !r.checked && r.guessed.includes(k));
   $('[data-k=gst].calc').hidden = r.pending || r.gst !== null || calc(r, 'gst') === null;
   $('[data-k=tip].calc').hidden = r.pending || r.tip !== null || calc(r, 'tip') === null;
@@ -384,44 +407,44 @@ async function crop(id) {
 /* ---------- 폴더 ---------- */
 let editing = false, query = '';
 const sumText = (t) => [['GST', t.gst], ['PST', t.pst], ['팁', t.tip]].filter((x) => x[1]).map(([n, v]) => `<span>${n} <span class="num">${money(v)}</span></span>`).join('');
-const recRow = (r, where) => `<button class="rec" data-act="open" data-id="${esc(r.id)}"><img src="${esc(r.thumb)}" alt=""><span class="grow"><b>${esc(r.memo.split('\n')[0] || r.merchant || '메모 없음')}</b><span class="muted">${esc([r.date.slice(5).replace('-', '/'), r.memo && r.merchant, !r.pending && r.cat !== undefined && `${catOf(r.cat).emoji} ${catOf(r.cat).name}`, r.card && `카드 ${r.card}`, where && label(folder(r.folderId))].filter(Boolean).join(' · '))}</span></span><span style="text-align:right"><span class="num">${r.pending ? '읽는 중' : r.total === null ? '–' : money(r.total)}</span>${needsCheck(r) ? '<br><span class="tag">확인 필요</span>' : ''}</span></button>`;
+const recRow = (r, where) => `<button class="rec" data-act="open" data-id="${esc(r.id)}"><span class="grow"><b>${esc(r.memo.split('\n')[0] || r.merchant || '메모 없음')}</b><span class="muted">${esc([day(r), !r.pending && r.cat !== undefined && catOf(r.cat).name, r.memo && r.merchant, r.card && `카드 ${r.card}`, where && label(folder(r.folderId))].filter(Boolean).join(', '))}</span></span><span class="end"><span class="num">${r.pending ? '읽는 중' : r.total === null ? '–' : money(r.total)}</span>${needsCheck(r) ? '<span class="tag">확인 필요</span>' : ''}</span></button>`;
 const newest = (a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt;
 
 function folderList() {
-  app.innerHTML = `<section class="page"><header><button class="icon" data-act="cam" aria-label="처음으로">‹</button><h1>폴더</h1><button class="text" data-act="edit">${editing ? '완료' : '편집'}</button><button class="text" data-act="newFolder">+ 새 폴더</button></header>
-    <input type="search" id="q" placeholder="메모, 가게, 금액, 카드 검색" aria-label="검색" value="${esc(query)}"><div id="list" style="margin-top:14px"></div>
-    <div class="f"><h2 style="font-size:16px;margin:26px 0 4px">백업</h2><p class="muted" style="margin:0 0 10px">사진은 이 폰에만 있어요. 앱을 지우면 같이 사라지니 가끔 백업해 주세요. ${S.lastBackup ? `마지막 백업: ${esc(new Date(S.lastBackup).toLocaleDateString('ko-KR'))}` : '아직 백업한 적이 없어요.'}</p>
+  app.innerHTML = `<section class="page"><header>${backBtn('cam', '처음으로')}<h1>폴더</h1><button class="text" data-act="edit">${editing ? '완료' : '편집'}</button><button class="text" data-act="newFolder">새 폴더</button></header>
+    <input type="search" id="q" placeholder="메모, 가게, 금액, 카드 검색" aria-label="검색" value="${esc(query)}"><div id="list"></div>
+    <div class="backup"><h2>백업</h2><p class="muted" style="margin:0 0 10px">사진은 이 폰에만 있어요. 앱을 지우면 같이 사라지니 가끔 백업해 주세요. ${S.lastBackup ? `마지막 백업: ${esc(new Date(S.lastBackup).toLocaleDateString('ko-KR'))}` : '아직 백업한 적이 없어요.'}</p>
     <div class="row"><button class="btn sub" data-act="backup">백업 만들기</button><button class="btn sub" data-act="restore">백업 불러오기</button></div></div>
-    <div class="dock"><button class="btn" data-act="native">영수증 찍기 · ${esc(label(folder(S.saveTo)))}</button></div></section>`;
+    ${dock(`${folder(S.saveTo).name}에 찍기`)}</section>`;
+  $('.dock [data-act=folders]').setAttribute('aria-current', 'page');
   drawList();
 }
 function drawList() {
   const q = query.trim().toLowerCase();
   if (q) {
     const hit = S.receipts.filter((r) => [r.memo, r.merchant, r.card, plain(r.total), r.date].join('\n').toLowerCase().includes(q)).sort(newest);
-    $('#list').innerHTML = hit.length ? `<div class="card">${hit.map((r) => recRow(r, true)).join('')}</div>` : '<p class="empty">찾는 영수증이 없어요</p>';
+    $('#list').innerHTML = hit.length ? `<div class="list">${hit.map((r) => recRow(r, true)).join('')}</div>` : '<p class="empty">찾는 영수증이 없어요</p>';
     return;
   }
-  $('#list').innerHTML = `<ul class="tree card">${F.flatten(S.folders).map((f) => {
+  $('#list').innerHTML = `<ul class="tree">${F.flatten(S.folders).map((f) => {
     const t = F.totals(S.folders, S.receipts, f.id), id = esc(f.id);
-    return `<li style="padding-left:${Math.min(f.depth, 4) * 22}px"><button class="open" data-act="${editing ? 'editFolder' : 'openFolder'}" data-id="${id}"><span class="emoji">${esc(f.emoji)}</span><span class="grow"><b>${esc(f.name)}</b><span class="muted">${t.count}장${f.id === S.saveTo ? ' · <span class="here" style="display:inline">자동 저장 폴더</span>' : ''}</span></span>${editing ? '' : `<span class="num">${money(t.total)}</span>`}</button>${editing ? `<button class="icon" data-act="up" data-id="${id}" aria-label="${esc(f.name)} 위로">▲</button><button class="icon" data-act="down" data-id="${id}" aria-label="${esc(f.name)} 아래로">▼</button>` : ''}</li>`;
+    return `<li style="padding-left:${Math.min(f.depth, 4) * 22}px"><button class="open" data-act="${editing ? 'editFolder' : 'openFolder'}" data-id="${id}"><span class="emoji">${esc(f.emoji)}</span><span class="grow"><b>${esc(f.name)}</b><span class="muted">${t.count}장${f.id === S.saveTo ? ', 찍으면 여기에 저장' : ''}</span></span>${editing ? '' : `<span class="num">${money(t.total)}</span>`}</button>${editing ? `<button class="icon" data-act="up" data-id="${id}" aria-label="${esc(f.name)} 위로">${icon('up', 22)}</button><button class="icon" data-act="down" data-id="${id}" aria-label="${esc(f.name)} 아래로">${icon('down', 22)}</button>` : ''}</li>`;
   }).join('')}</ul>${editing ? '<p class="muted">폴더를 누르면 이름, 이모티콘, 위치를 바꿀 수 있어요.</p>' : ''}`;
 }
 
 /** 카테고리 파이차트. 조각이나 이름을 누르면 그 영수증만 보인다 */
 let only = null, onlyIn = null;
 function pie(rows) {
-  const C = 66, R = 65, pt = (a, r = R) => `${(C + r * Math.sin(a)).toFixed(2)} ${(C - r * Math.cos(a)).toFixed(2)}`;
+  const C = 66, R = 65, pt = (a) => `${(C + R * Math.sin(a)).toFixed(2)} ${(C - R * Math.cos(a)).toFixed(2)}`;
   const slices = rows.filter((x) => x.share > 0), css = (x) => `fill:var(--c-${x.id || 'none'})`; let a = 0;
   const attr = (x) => `data-act="only" data-c="${x.id}" style="${css(x)}" class="${only !== null && only !== x.id ? 'off' : ''}"`;
   const draw = slices.map((x) => {
-    const b = a + x.share * 2 * Math.PI, m = (a + b) / 2;
-    const s = slices.length === 1 ? `<circle cx="${C}" cy="${C}" r="${R}" ${attr(x)}/>` : `<path d="M${C} ${C}L${pt(a)}A${R} ${R} 0 ${x.share > 0.5 ? 1 : 0} 1 ${pt(b)}Z" ${attr(x)}/>`;
-    const [tx, ty] = (slices.length === 1 ? `${C} ${C}` : pt(m, R * 0.64)).split(' '); a = b;
-    return [s, x.share >= 0.09 ? `<text x="${tx}" y="${ty}">${x.emoji}</text>` : ''];
+    const b = a + x.share * 2 * Math.PI;
+    const d = slices.length === 1 ? `<circle cx="${C}" cy="${C}" r="${R}" ${attr(x)}/>` : `<path d="M${C} ${C}L${pt(a)}A${R} ${R} 0 ${x.share > 0.5 ? 1 : 0} 1 ${pt(b)}Z" ${attr(x)}/>`;
+    a = b; return d;
   });
-  return `<div class="card pie">${slices.length ? `<svg viewBox="0 0 132 132" role="img" aria-label="카테고리별 지출 ${rows.map((x) => `${x.name} ${x.pct}%`).join(', ')}">${draw.map((d) => d[0]).join('')}${draw.map((d) => d[1]).join('')}</svg>` : ''}<div class="legend">${rows.map((x) =>
-    `<button data-act="only" data-c="${x.id}" aria-pressed="${only === x.id}"><i style="background:var(--c-${x.id || 'none'})"></i><b>${x.name}</b><span class="num">${money(x.total)}</span><small>${x.pct}% · ${x.count}장</small></button>`).join('')}</div></div>`;
+  return `<div class="pie">${slices.length ? `<svg viewBox="0 0 132 132" role="img" aria-label="카테고리별 지출 ${rows.map((x) => `${x.name} ${x.pct}%`).join(', ')}">${draw.join('')}</svg>` : ''}<div class="legend">${rows.map((x) =>
+    `<button data-act="only" data-c="${x.id}" aria-pressed="${only === x.id}"><i style="background:var(--c-${x.id || 'none'})"></i><b>${x.name}</b><span class="num">${money(x.total)}</span><small>${x.pct}%, ${x.count}장</small></button>`).join('')}</div></div>`;
 }
 
 function receiptList(id) {
@@ -431,14 +454,14 @@ function receiptList(id) {
   const f = folder(id), t = F.totals(S.folders, S.receipts, id), subs = F.childrenOf(S.folders, id);
   const own = (only === null ? all.filter((r) => r.folderId === id) : all.filter((r) => r.total !== null && catOf(r.cat).id === only)).sort(newest), months = new Map();
   for (const r of own) { const m = r.date.slice(0, 7); months.set(m, [...(months.get(m) || []), r]); }
-  app.innerHTML = `<section class="page"><header><button class="icon" data-act="upFolder" data-id="${esc(id)}" aria-label="뒤로">‹</button><h1>${esc(label(f))}</h1><button class="text" data-act="export" data-id="${esc(id)}">내보내기</button><button class="text" data-act="editFolder" data-id="${esc(id)}">편집</button></header>
-    <div class="card sum"><span class="muted">${t.count}장${subs.length ? ' (하위 폴더 포함)' : ''}</span><strong class="num">${money(t.total)}</strong><div class="chips muted">${sumText(t)}</div></div>
+  app.innerHTML = `<section class="page"><header>${backBtn('upFolder', '뒤로', id)}<h1>${esc(label(f))}</h1><button class="text" data-act="export" data-id="${esc(id)}">내보내기</button><button class="text" data-act="editFolder" data-id="${esc(id)}">편집</button></header>
+    <div class="sum"><span class="muted">영수증 ${t.count}장${subs.length ? ' (하위 폴더 포함)' : ''}</span><strong class="num">${money(t.total)}</strong><div class="chips muted">${sumText(t)}</div></div>
     ${rows.length ? pie(rows) : ''}
-    ${only !== null ? `<div class="only"><span>${catOf(only).emoji} ${catOf(only).name}만 보는 중</span><button class="text" data-act="only" data-c="${only}">전체 보기</button></div>` : ''}
-    ${subs.length && only === null ? `<ul class="tree card">${subs.map((s) => `<li><button class="open" data-act="openFolder" data-id="${esc(s.id)}"><span class="emoji">${esc(s.emoji)}</span><span class="grow"><b>${esc(s.name)}</b></span><span class="num">${money(F.totals(S.folders, S.receipts, s.id).total)}</span></button></li>`).join('')}</ul>` : ''}
-    ${[...months].map(([m, rs]) => `<div class="month"><span>${+m.slice(0, 4)}년 ${+m.slice(5)}월</span><span class="num">${money(rs.reduce((s, r) => s + (r.total || 0), 0))}</span></div><div class="card">${rs.map((r) => recRow(r, only !== null && subs.length > 0)).join('')}</div>`).join('')}
+    ${only !== null ? `<div class="only"><span>${catOf(only).name}만 보는 중</span><button class="text" data-act="only" data-c="${only}">전체 보기</button></div>` : ''}
+    ${subs.length && only === null ? `<ul class="tree">${subs.map((s) => `<li><button class="open" data-act="openFolder" data-id="${esc(s.id)}"><span class="emoji">${esc(s.emoji)}</span><span class="grow"><b>${esc(s.name)}</b></span><span class="num">${money(F.totals(S.folders, S.receipts, s.id).total)}</span></button></li>`).join('')}</ul>` : ''}
+    ${[...months].map(([m, rs]) => `<div class="month"><span>${+m.slice(0, 4)}년 ${+m.slice(5)}월</span><span class="num">${money(rs.reduce((s, r) => s + (r.total || 0), 0))}</span></div><div class="list">${rs.map((r) => recRow(r, only !== null && subs.length > 0)).join('')}</div>`).join('')}
     ${own.length || subs.length ? '' : '<p class="empty">아직 영수증이 없어요.<br>찍으면 여기에 모여요.</p>'}
-    <div class="dock"><button class="btn" data-act="camHere" data-id="${esc(id)}">이 폴더에 찍기</button></div></section>`;
+    ${dock('이 폴더에 찍기', id)}</section>`;
 }
 
 function folderDialog(id) {
@@ -487,10 +510,10 @@ async function commitFolders(next) {
 function setSaveTo(id) { S.saveTo = id; db.setMeta('saveTo', id).catch(oops('설정을 저장하지 못했어요')); }
 
 function saveToDialog() {
-  dlg.innerHTML = `<h2>어느 폴더에 저장할까요?</h2><ul class="tree card">${F.flatten(S.folders).map((f) => `<li style="padding-left:${Math.min(f.depth, 4) * 22}px"><button class="open" data-id="${esc(f.id)}"><span class="emoji">${esc(f.emoji)}</span><span class="grow"><b>${esc(f.name)}</b></span>${f.id === S.saveTo ? '<span class="here">✓</span>' : ''}</button></li>`).join('')}</ul><div class="row" style="margin-top:14px"><button class="btn sub" data-d="close">닫기</button></div>`;
+  dlg.innerHTML = `<h2>어느 폴더에 저장할까요?</h2><ul class="tree">${F.flatten(S.folders).map((f) => `<li style="padding-left:${Math.min(f.depth, 4) * 22}px"><button class="open" data-id="${esc(f.id)}"><span class="emoji">${esc(f.emoji)}</span><span class="grow"><b>${esc(f.name)}</b></span>${f.id === S.saveTo ? '<span class="here">✓</span>' : ''}</button></li>`).join('')}</ul><div class="row" style="margin-top:14px"><button class="btn sub" data-d="close">닫기</button></div>`;
   dlg.onclick = (e) => {
     const b = e.target.closest('button'); if (!b) return;
-    if (b.dataset.id) { setSaveTo(b.dataset.id); const p = $('[data-act=saveTo]'); if (p) p.textContent = `저장: ${label(folder(S.saveTo))} ▾`; }
+    if (b.dataset.id) { setSaveTo(b.dataset.id); const p = $('[data-act=saveTo]'); if (p) p.innerHTML = saveInto(); }
     dlg.close();
   };
   dlg.showModal();
@@ -589,7 +612,8 @@ const act = {
   shutter: () => { const v = $('video'); capture(v, v.videoWidth, v.videoHeight); },
   album: () => $('#pick').click(), native: () => $('#shoot').click(),
   saveTo: saveToDialog, folders: () => go('#/folders'), cam: () => go('#/'), quick: () => go('#/cam'),
-  camHere: (d) => { setSaveTo(d.id); act.native(); },
+  camHere: (d) => { setSaveTo(d.id); act.native(); }, albumHere: (d) => { setSaveTo(d.id); act.album(); },
+  search: () => { query = ''; go('#/folders'); addEventListener('hashchange', () => $('#q')?.focus(), { once: true }); },
   openFolder: (d) => go(`#/f/${d.id}`), open: (d) => go(`#/r/${d.id}`),
   upFolder: (d) => { const p = folder(d.id).parentId; go(p ? `#/f/${p}` : '#/folders'); },
   edit: () => { editing = !editing; folderList(); }, newFolder: () => folderDialog(), editFolder: (d) => folderDialog(d.id),
