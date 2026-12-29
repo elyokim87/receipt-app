@@ -38,14 +38,26 @@ function render() {
   else if (v === 'f' && folder(id)) receiptList(id);
   else if (v === 'r' && receipt(id)) detail(id);
   else if (v === 'crop' && receipt(id)) crop(id);
-  else camera();
+  else if (v === 'cam') camera();
+  else home();
   scrollTo(0, 0);
 }
 
-/* ---------- 카메라 ---------- */
+/* ---------- 첫 화면 ---------- */
+// 아이폰 기본 카메라는 버튼을 눌러야만 열 수 있어서, 첫 화면은 큰 버튼 하나로 둔다
+function home() {
+  app.innerHTML = `<section class="cam home">
+    <div class="bar"><button class="pill" data-act="saveTo">저장: ${esc(label(folder(S.saveTo)))} ▾</button></div>
+    <div class="view"><button class="snap" data-act="native"><i>📷</i>영수증 찍기</button><p class="muted">영수증이 화면에 꽉 차게 찍어 주세요</p></div>
+    <div class="ctl"><button data-act="album"><i>🖼️</i>앨범</button>
+      <button data-act="quick"><i>⚡</i>빠르게 찍기</button>
+      <button data-act="folders"><i>📁</i>폴더</button></div></section>`;
+}
+
+/* ---------- 앱 카메라 (빠르게 찍기) ---------- */
 function camera() {
   app.innerHTML = `<section class="cam">
-    <div class="bar"><button class="pill" data-act="saveTo">저장: ${esc(label(folder(S.saveTo)))} ▾</button><button class="pill" data-act="native" aria-label="아이폰 기본 카메라로 선명하게 찍기">📸 선명하게</button></div>
+    <div class="bar"><button class="pill" data-act="cam" aria-label="처음으로">‹</button><button class="pill" data-act="saveTo">저장: ${esc(label(folder(S.saveTo)))} ▾</button></div>
     <div class="view"><video playsinline muted autoplay></video><div class="msg" hidden></div></div>
     <div class="ctl"><button data-act="album"><i>🖼️</i>앨범</button>
       <button class="shutter" data-act="shutter" aria-label="촬영" disabled></button>
@@ -85,7 +97,7 @@ async function capture(src, w, h) {
     const k = Math.min(1, 4032 / Math.max(w, h)), c = document.createElement('canvas');
     c.width = Math.round(w * k); c.height = Math.round(h * k);
     c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
-    $('.view')?.insertAdjacentHTML('beforeend', '<div class="busy">보정하는 중…</div>');
+    $('#busy').hidden = false;
     await new Promise((r) => setTimeout(r, 30));
     const px = pixels(c), found = detectCorners(px), made = await scan(px, found.corners);
     // 보정은 최대 화질로 하고, 원본은 저장 공간을 아끼려고 조금 줄여 보관한다
@@ -102,8 +114,8 @@ async function capture(src, w, h) {
     S.receipts.push(r);
     readQueue(r.id);
     go(`#/r/${r.id}`);
-  } catch (e) { oops('사진을 저장하지 못했어요')(e); $('.busy')?.remove(); }
-  finally { capturing = false; }
+  } catch (e) { oops('사진을 저장하지 못했어요')(e); }
+  finally { capturing = false; $('#busy').hidden = true; }
 }
 
 const pixels = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height);
@@ -118,9 +130,10 @@ async function scan(px, corners) {
 }
 async function fromFile(file) {
   const url = URL.createObjectURL(file), img = new Image();
+  $('#busy').hidden = false; // 큰 사진은 여는 데도 시간이 걸린다
   try { img.src = url; await img.decode(); await capture(img, img.naturalWidth, img.naturalHeight); }
   catch (e) { oops('이 사진은 열 수 없어요')(e); }
-  finally { URL.revokeObjectURL(url); }
+  finally { URL.revokeObjectURL(url); if (!capturing) $('#busy').hidden = true; }
 }
 
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
@@ -211,7 +224,7 @@ function detail(id) {
     <div class="row f"><div><label for="i-merchant">가게</label><input id="i-merchant" data-k="merchant" autocomplete="off"></div><div><label for="i-date">날짜</label><input id="i-date" data-k="date" type="date"></div></div>
     <div class="f"><label for="i-card">카드 뒤 4자리</label><input id="i-card" data-k="card" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="영수증에 없으면 비워 두세요"></div>
     <button class="btn bad" data-act="delReceipt">영수증 삭제</button>
-    <div class="dock"><button class="btn" data-act="cam">다음 영수증 찍기</button></div></section>`;
+    <div class="dock"><button class="btn" data-act="native">다음 영수증 찍기 · ${esc(label(folder(S.saveTo)))}</button></div></section>`;
   cleanup = () => { if (scanUrl) URL.revokeObjectURL(scanUrl); scanUrl = null; };
   showScan(id);
   fillDetail(r);
@@ -333,11 +346,11 @@ const recRow = (r, where) => `<button class="rec" data-act="open" data-id="${esc
 const newest = (a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt;
 
 function folderList() {
-  app.innerHTML = `<section class="page"><header><h1>폴더</h1><button class="text" data-act="edit">${editing ? '완료' : '편집'}</button><button class="text" data-act="newFolder">+ 새 폴더</button></header>
+  app.innerHTML = `<section class="page"><header><button class="icon" data-act="cam" aria-label="처음으로">‹</button><h1>폴더</h1><button class="text" data-act="edit">${editing ? '완료' : '편집'}</button><button class="text" data-act="newFolder">+ 새 폴더</button></header>
     <input type="search" id="q" placeholder="메모, 가게, 금액, 카드 검색" aria-label="검색" value="${esc(query)}"><div id="list" style="margin-top:14px"></div>
     <div class="f"><h2 style="font-size:16px;margin:26px 0 4px">백업</h2><p class="muted" style="margin:0 0 10px">사진은 이 폰에만 있어요. 앱을 지우면 같이 사라지니 가끔 백업해 주세요. ${S.lastBackup ? `마지막 백업: ${esc(new Date(S.lastBackup).toLocaleDateString('ko-KR'))}` : '아직 백업한 적이 없어요.'}</p>
     <div class="row"><button class="btn sub" data-act="backup">백업 만들기</button><button class="btn sub" data-act="restore">백업 불러오기</button></div></div>
-    <div class="dock"><button class="btn" data-act="cam">영수증 찍기</button></div></section>`;
+    <div class="dock"><button class="btn" data-act="native">영수증 찍기 · ${esc(label(folder(S.saveTo)))}</button></div></section>`;
   drawList();
 }
 function drawList() {
@@ -414,7 +427,7 @@ function saveToDialog() {
   dlg.innerHTML = `<h2>어느 폴더에 저장할까요?</h2><ul class="tree card">${F.flatten(S.folders).map((f) => `<li style="padding-left:${Math.min(f.depth, 4) * 22}px"><button class="open" data-id="${esc(f.id)}"><span class="emoji">${esc(f.emoji)}</span><span class="grow"><b>${esc(f.name)}</b></span>${f.id === S.saveTo ? '<span class="here">✓</span>' : ''}</button></li>`).join('')}</ul><div class="row" style="margin-top:14px"><button class="btn sub" data-d="close">닫기</button></div>`;
   dlg.onclick = (e) => {
     const b = e.target.closest('button'); if (!b) return;
-    if (b.dataset.id) { setSaveTo(b.dataset.id); const p = $('.pill'); if (p) p.textContent = `저장: ${label(folder(S.saveTo))} ▾`; }
+    if (b.dataset.id) { setSaveTo(b.dataset.id); const p = $('[data-act=saveTo]'); if (p) p.textContent = `저장: ${label(folder(S.saveTo))} ▾`; }
     dlg.close();
   };
   dlg.showModal();
@@ -511,8 +524,8 @@ async function restore(file) {
 const act = {
   shutter: () => { const v = $('video'); capture(v, v.videoWidth, v.videoHeight); },
   album: () => $('#pick').click(), native: () => $('#shoot').click(),
-  saveTo: saveToDialog, folders: () => go('#/folders'), cam: () => go('#/'),
-  camHere: (d) => { setSaveTo(d.id); go('#/'); },
+  saveTo: saveToDialog, folders: () => go('#/folders'), cam: () => go('#/'), quick: () => go('#/cam'),
+  camHere: (d) => { setSaveTo(d.id); act.native(); },
   openFolder: (d) => go(`#/f/${d.id}`), open: (d) => go(`#/r/${d.id}`),
   upFolder: (d) => { const p = folder(d.id).parentId; go(p ? `#/f/${p}` : '#/folders'); },
   edit: () => { editing = !editing; folderList(); }, newFolder: () => folderDialog(), editFolder: (d) => folderDialog(d.id),
@@ -559,7 +572,7 @@ async function load() {
 }
 addEventListener('hashchange', render);
 load().then(() => {
-  history.replaceState(null, '', '#/'); // 켤 때는 항상 카메라
+  history.replaceState(null, '', '#/'); // 켤 때는 항상 첫 화면
   render();
   S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
   S.receipts.filter((r) => !r.pending && !r.checked && (r.total === null || needsCheck(r)) && (r.readV || 1) < READ_V).forEach((r) => reread(r.id));
