@@ -1,7 +1,7 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
 import { mergeReads, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted } from './lib/parse.js';
-import { detectCorners, warp, toBlackWhite, toRGBA, fullCorners } from './lib/scan.js';
+import { detectCorners, flatten, toRGBA, fullCorners } from './lib/scan.js';
 import { readText } from './lib/ocr.js';
 import { exportBackup, importBackup } from './lib/backup.js';
 import { periods, byDate, imageFiles, pdfFile } from './lib/share.js';
@@ -45,7 +45,7 @@ function render() {
 /* ---------- 카메라 ---------- */
 function camera() {
   app.innerHTML = `<section class="cam">
-    <div class="bar"><button class="pill" data-act="saveTo">저장: ${esc(label(folder(S.saveTo)))} ▾</button></div>
+    <div class="bar"><button class="pill" data-act="saveTo">저장: ${esc(label(folder(S.saveTo)))} ▾</button><button class="pill" data-act="native" aria-label="아이폰 기본 카메라로 선명하게 찍기">📸 선명하게</button></div>
     <div class="view"><video playsinline muted autoplay></video><div class="msg" hidden></div></div>
     <div class="ctl"><button data-act="album"><i>🖼️</i>앨범</button>
       <button class="shutter" data-act="shutter" aria-label="촬영" disabled></button>
@@ -82,21 +82,23 @@ async function capture(src, w, h) {
   if (!w || !h) return toast('카메라가 준비되는 중이에요');
   capturing = true;
   try {
-    const k = Math.min(1, 2600 / Math.max(w, h)), c = document.createElement('canvas');
+    const k = Math.min(1, 4032 / Math.max(w, h)), c = document.createElement('canvas');
     c.width = Math.round(w * k); c.height = Math.round(h * k);
     c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
     $('.view')?.insertAdjacentHTML('beforeend', '<div class="busy">보정하는 중…</div>');
     await new Promise((r) => setTimeout(r, 30));
-    const found = detectCorners(pixels(c));
-    const made = await scan(c, found.corners);
+    const px = pixels(c), found = detectCorners(px), made = await scan(px, found.corners);
+    // 보정은 최대 화질로 하고, 원본은 저장 공간을 아끼려고 조금 줄여 보관한다
+    const s = Math.min(1, 3000 / Math.max(c.width, c.height)), keep = document.createElement('canvas');
+    keep.width = Math.round(c.width * s); keep.height = Math.round(c.height * s); keep.getContext('2d').drawImage(c, 0, 0, keep.width, keep.height);
     const now = new Date();
     const r = {
       id: uid(), folderId: S.saveTo, createdAt: now.getTime(), merchant: '', memo: '', card: '',
       date: new Date(now - now.getTimezoneOffset() * 6e4).toISOString().slice(0, 10),
       subtotal: null, gst: null, pst: null, tip: null, total: null,
-      guessed: [], edited: [], sure: found.sure, checked: false, pending: true, corners: found.corners, thumb: made.thumb, rev: 0,
+      guessed: [], edited: [], sure: found.sure, checked: false, pending: true, corners: found.corners.map((p) => ({ x: p.x * s, y: p.y * s })), thumb: made.thumb, rev: 0,
     };
-    await db.putReceipt(r, { scan: made.jpeg, original: await jpeg(c, 0.82) });
+    await db.putReceipt(r, { scan: made.jpeg, original: await jpeg(keep, 0.82) });
     S.receipts.push(r);
     readQueue(r.id);
     go(`#/r/${r.id}`);
@@ -106,8 +108,8 @@ async function capture(src, w, h) {
 
 const pixels = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height);
 const jpeg = (c, q) => new Promise((ok, no) => c.toBlob((b) => (b ? b.arrayBuffer().then(ok, no) : no(new Error('사진 변환 실패'))), 'image/jpeg', q));
-async function scan(canvas, corners) {
-  const bw = toBlackWhite(warp(pixels(canvas), corners));
+async function scan(px, corners) {
+  const bw = flatten(px, corners);
   const c = document.createElement('canvas'); c.width = bw.w; c.height = bw.h;
   c.getContext('2d').putImageData(new ImageData(toRGBA(bw), bw.w, bw.h), 0, 0);
   const t = document.createElement('canvas'); t.width = 126; t.height = Math.max(1, Math.min(320, Math.round(126 * bw.h / bw.w)));
@@ -123,23 +125,25 @@ async function fromFile(file) {
 
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
-const READ_V = 2; // 읽는 방식이 좋아지면 올린다. 합계를 못 읽었던 영수증을 자동으로 다시 읽는다
-/** 모서리를 못 찾았던 사진은 모서리부터 다시 찾고, 금액을 다시 읽는다. 직접 고친 값은 그대로 둔다. */
+const READ_V = 3; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+/** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id) {
   const r = receipt(id); r.pending = true; r.checked = false;
   const rev = ++r.rev;
   chain = chain.then(async () => {
-    if (receipt(id) !== r || r.rev !== rev || r.sure) return;
+    if (receipt(id) !== r || r.rev !== rev) return;
     try {
       const im = await db.get('images', id), url = URL.createObjectURL(new Blob([im.original], { type: 'image/jpeg' })), img = new Image();
       try { img.src = url; await img.decode(); } finally { URL.revokeObjectURL(url); }
       const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight; c.getContext('2d').drawImage(img, 0, 0);
-      const found = detectCorners(pixels(c)); if (!found.sure) return;
-      const made = await scan(c, found.corners);
+      const px = pixels(c), found = detectCorners(px), far = Math.max(c.width, c.height) * 0.12;
+      // 예전 모서리와 많이 다르면 손으로 맞춘 것일 수 있으니 그대로 쓴다
+      const keep = r.manual || !found.sure || (r.sure && found.corners.some((p, i) => Math.hypot(p.x - r.corners[i].x, p.y - r.corners[i].y) > far));
+      const corners = keep ? r.corners : found.corners, sure = r.sure || found.sure, made = await scan(px, corners);
       if (receipt(id) !== r || r.rev !== rev) return;
-      const next = { ...r, corners: found.corners, sure: true, thumb: made.thumb };
+      const next = { ...r, corners, sure, thumb: made.thumb };
       await db.putReceipt(next, { scan: made.jpeg, original: im.original });
-      Object.assign(r, { corners: next.corners, sure: true, thumb: next.thumb });
+      Object.assign(r, { corners, sure, thumb: next.thumb });
       if (location.hash === `#/r/${id}`) showScan(id);
     } catch (e) { console.error(e); }
   });
@@ -311,8 +315,8 @@ async function crop(id) {
       b.disabled = true; b.textContent = '보정하는 중…';
       await new Promise((ok) => setTimeout(ok, 30));
       try {
-        const made = await scan(src, pts);
-        const next = { ...r, corners: pts, thumb: made.thumb, sure: true, pending: true, checked: false, rev: r.rev + 1 };
+        const made = await scan(pixels(src), pts);
+        const next = { ...r, corners: pts, thumb: made.thumb, sure: true, manual: true, pending: true, checked: false, rev: r.rev + 1 };
         await db.putReceipt(next, { scan: made.jpeg, original: im.original });
         Object.assign(r, next); readQueue(id);
         if (!gone) history.back();
@@ -558,7 +562,7 @@ load().then(() => {
   history.replaceState(null, '', '#/'); // 켤 때는 항상 카메라
   render();
   S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
-  S.receipts.filter((r) => !r.pending && r.total === null && (r.readV || 1) < READ_V).forEach((r) => reread(r.id));
+  S.receipts.filter((r) => !r.pending && !r.checked && (r.total === null || needsCheck(r)) && (r.readV || 1) < READ_V).forEach((r) => reread(r.id));
   fillCards();
   navigator.storage?.persist?.().catch(() => {});
 }).catch((e) => { console.error(e); app.innerHTML = '<p class="empty">저장소를 열 수 없어요. 개인정보 보호 모드라면 일반 모드로 열어 주세요.</p>'; });
