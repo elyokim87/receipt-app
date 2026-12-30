@@ -6,7 +6,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 button{border:0;background:none;padding:0;cursor:pointer;touch-action:manipulation}
 button:disabled{opacity:.35}
 :focus-visible{outline:2px solid var(--go);outline-offset:2px}
-.page{max-width:620px;margin:auto;padding:0 24px calc(136px + var(--bot))}
+.page{max-width:620px;margin:auto;overflow-x:clip;padding:0 24px calc(136px + var(--bot))}
 header{position:sticky;top:0;z-index:3;display:flex;align-items:center;gap:4px;min-height:52px;padding:calc(6px + var(--top)) 0 6px;background:var(--bg)}
 header h1{flex:1;min-width:0;margin:0;font-size:18px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .icon{min-width:44px;height:44px;display:grid;place-items:center;border-radius:12px}
@@ -76,6 +76,16 @@ label{display:block;margin:0 0 5px;font-size:14px;color:var(--soft)}
 .grow{flex:1;min-width:0}.grow b,.grow span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .grow b{font-weight:500}
 .here{font-weight:600}
+/* 카테고리: 폴더 묶음의 제목. 영수증은 폴더에만 들어간다 */
+.group{margin-top:26px}#list .group:first-child{margin-top:16px}
+.cat{display:flex;align-items:center;border-bottom:1px solid var(--line)}
+.cat .open{flex:1;min-width:0;display:flex;align-items:center;gap:12px;min-height:46px;text-align:left}
+.cat h2{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cat .num{color:var(--soft);font-size:15px}
+.cat .open+.icon:last-child{margin-right:-11px}
+.add{width:100%;min-height:54px;text-align:left;color:var(--soft);font-weight:500}
+.group h3{margin:0;padding-bottom:6px;font-size:14px;font-weight:600;color:var(--soft);border-bottom:1px solid var(--line)}
+.swipe{min-height:calc(100vh - 188px - var(--top) - var(--bot));min-height:calc(100dvh - 188px - var(--top) - var(--bot));touch-action:pan-y}
 #list{margin-top:10px}
 .backup{margin-top:36px;padding-top:20px;border-top:1px solid var(--line)}
 .backup h2{margin-bottom:4px}
@@ -144,3 +154,5 @@ dialog h2{margin:0 0 12px;font-size:19px}
 #toast{position:fixed;left:20px;right:20px;bottom:calc(132px + var(--bot));width:fit-content;margin:auto;transform:translateY(12px);z-index:20;padding:11px 18px;border-radius:12px;background:#14171af2;color:#fff;font-size:15px;text-wrap:balance;opacity:0;pointer-events:none;transition:.2s}
 #toast.on{opacity:1;transform:none}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+
+.peek{position:fixed;top:38%;z-index:1;opacity:0;pointer-events:none;overflow:hidden;text-align:center;font-weight:600;overflow-wrap:anywhere}
