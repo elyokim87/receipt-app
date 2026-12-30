@@ -467,7 +467,7 @@ async function crop(id) {
 /* ---------- 폴더 ---------- */
 let editing = false, query = '';
 const sumText = (t) => [['GST', t.gst], ['PST', t.pst], ['팁', t.tip]].filter((x) => x[1]).map(([n, v]) => `<span>${n} <span class="num">${money(v)}</span></span>`).join('');
-const recRow = (r, where) => `<button class="rec" data-act="open" data-id="${esc(r.id)}"><span class="grow"><b>${esc(r.merchant || (r.pending ? '새 영수증' : '가게 이름 없음'))}</b><span class="muted">${esc([day(r), !r.pending && r.cat !== undefined && catOf(r.cat).name, r.card && `카드 ${r.card}`, where && label(folder(r.folderId)), r.memo.trim().split('\n')[0]].filter(Boolean).join(', '))}</span></span><span class="end"><span class="num">${r.pending ? '읽는 중' : r.total === null ? '–' : money(r.total)}</span>${needsCheck(r) ? '<span class="tag">확인 필요</span>' : ''}</span></button>`;
+const recRow = (r, where) => `<button class="rec" data-act="open" data-id="${esc(r.id)}"><span class="grow"><b>${esc(r.merchant || (r.pending ? '새 영수증' : '가게 이름 없음'))}</b><span class="muted">${esc([day(r), !r.pending && r.cat !== undefined && catOf(r.cat).name, r.memo.trim().split('\n')[0], r.card && `카드 ${r.card}`, where && label(folder(r.folderId))].filter(Boolean).join(', '))}</span></span><span class="end"><span class="num">${r.pending ? '읽는 중' : r.total === null ? '–' : money(r.total)}</span>${needsCheck(r) ? '<span class="tag">확인 필요</span>' : ''}</span></button>`;
 const newest = (a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt;
 
 function folderList() {
