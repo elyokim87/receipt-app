@@ -1,7 +1,7 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
-import { mergeReads, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, fillTaxes } from './lib/parse.js';
-import { detectCorners, flatten, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
+import { mergeReads, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, fillTaxes, noItems } from './lib/parse.js';
+import { isScreen, isDarkShot, detectCorners, flatten, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
 import { readText, readMarks } from './lib/ocr.js';
 import { CATS, catOf, classify, findMark, learned, isMall, merchantKey, breakdown, storeName } from './lib/category.js';
 import { exportBackup, importBackup } from './lib/backup.js';
@@ -22,7 +22,7 @@ const folder = (id) => S.folders.find((f) => f.id === id);
 const receipt = (id) => S.receipts.find((r) => r.id === id);
 const label = (f) => `${f.emoji} ${f.name}`;
 const go = (h) => { if (location.hash === h) render(); else location.hash = h; };
-const needsCheck = (r) => !r.checked && !r.pending && (!r.sure || r.guessed.length > 0 || isBalanced(r) === false || differsFromPrinted(r));
+const needsCheck = (r) => !r.checked && !r.pending && (!r.sure || r.guessed.some((k) => k !== 'date') || isBalanced(r) === false || differsFromPrinted(r));
 
 const ICONS = {
   cam: '<path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h1.7l1.3-2h7l1.3 2h1.7A2.5 2.5 0 0 1 21 8.5v8a2.5 2.5 0 0 1-2.500 2.500h-13A2.500 2.500 0 0 1 3 16.500z"/><circle cx="12" cy="12.300" r="3.700"/>',
@@ -107,6 +107,8 @@ function camera() {
   start();
 }
 
+/** 그 시각의 이 폰 날짜 */
+const dayOf = (t) => { const d = new Date(t); return new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10); };
 let capturing = false;
 async function capture(src, w, h) {
   if (capturing) return;
@@ -125,7 +127,7 @@ async function capture(src, w, h) {
     const now = new Date();
     const r = {
       id: uid(), folderId: S.saveTo, createdAt: now.getTime(), merchant: '', memo: '', card: '',
-      date: new Date(now - now.getTimezoneOffset() * 6e4).toISOString().slice(0, 10),
+      date: dayOf(now),
       subtotal: null, gst: null, pst: null, tip: null, total: null,
       guessed: [], edited: [], sure: found.sure, cut: found.cut, checked: false, pending: true, corners: found.corners.map((p) => ({ x: p.x * s, y: p.y * s })), thumb: made.thumb, rev: 0,
     };
@@ -157,7 +159,7 @@ async function fromFile(file) {
 
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
-const READ_V = 5; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const READ_V = 6; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id) {
   const r = receipt(id); r.pending = true; r.checked = false;
@@ -186,7 +188,7 @@ function readQueue(id) {
     try {
       const img = await db.get('images', id);
       const read = await readText(new Blob([img.scan], { type: 'image/jpeg' }), readScore);
-      p = { ...mergeReads(read.texts), card: cardOf(read.cardLines), text: read.texts.join('\n').slice(0, 8000) };
+      p = { ...mergeReads(read.texts, dayOf(r.createdAt)), card: cardOf(read.cardLines), text: read.texts.join('\n').slice(0, 8000) };
     } catch (e) { console.error(e); }
     // 그 사이 지웠거나 모서리를 다시 잡았으면 버린다
     if (receipt(id) !== r || r.rev !== rev) return;
@@ -213,10 +215,10 @@ function refresh(id) {
 /** 읽은 글자로 카테고리를 고른다. 직접 고른 것은 그대로 둔다. mark: 무늬에서 읽은 상표 */
 function guessCat(r, mark = '') {
   if (mark) r.text = `${mark}\n${r.text || ''}`;
-  const c = classify(r.text || '', r);
+  const c = classify(r.text || '', r), shop = classify(noItems(r.text || ''), r).brand; // 상품 이름 속의 상표는 가게가 아니다
   // 쇼핑몰 이름만 찍혀 있거나 종이에 상표가 깔려 있으면 상표를 가게 이름으로 쓴다
-  if (c.brand && !r.edited.includes('merchant') && (mark || !r.merchant || isMall(r.merchant))) r.merchant = c.brand.toUpperCase();
-  if (!r.edited.includes('merchant')) r.merchant = storeName(r.text || '', r.merchant);
+  if (shop && !r.edited.includes('merchant') && (mark || !r.merchant || isMall(r.merchant))) r.merchant = shop.toUpperCase();
+  if (!r.edited.includes('merchant')) r.merchant = storeName(noItems(r.text || ''), r.merchant);
   if (!r.edited.includes('cat')) r.cat = learned(S.receipts, r.merchant) || c.cat;
 }
 const canvasOf = async (buf) => {
@@ -232,8 +234,9 @@ async function readMark(r) {
   const rev = r.rev;
   try {
     // 흑백에 남은 무늬부터 보고, 거기서 지워졌으면 원본에서 찾는다
-    const im = await db.get('images', r.id), bw = await canvasOf(im.scan);
-    const mark = await readMarks([faintMarks(pixels(bw), fullCorners(bw.width, bw.height)), faintMarks(pixels(await canvasOf(im.original)), r.corners)], findMark);
+    const im = await db.get('images', r.id); const px = pixels(await canvasOf(im.original)); if (isDarkShot(px, r.corners)) return; // 화면 캡처에는 종이 무늬가 없다
+    const bw = await canvasOf(im.scan);
+    const mark = await readMarks([faintMarks(pixels(bw), fullCorners(bw.width, bw.height)), faintMarks(px, r.corners)], findMark);
     if (!mark || receipt(r.id) !== r || r.rev !== rev) return;
     guessCat(r, mark);
     await save(r); refresh(r.id);
@@ -248,6 +251,26 @@ function fixNames() {
     if (next === r.merchant) continue;
     r.merchant = next; guessCat(r); save(r);
   }
+}
+
+/** 예전에 뭉개진 채 저장된 화면 캡처의 그림만 다시 만든다. 이미 확인한 금액은 그대로 둔다. */
+function fixScreens() {
+  const old = (r) => r && !r.pending && !r.manual && (r.readV || 1) < 6;
+  for (const { id } of S.receipts.filter(old)) chain = chain.then(async () => {
+    const r = receipt(id); if (!old(r)) return;
+    const rev = r.rev;
+    try {
+      const im = await db.get('images', id), px = pixels(await canvasOf(im.original));
+      const f = isScreen(px) && detectCorners(px);
+      if (f && isDarkShot(px, f.corners)) {
+        const made = await scan(px, f.corners); if (receipt(id) !== r || r.rev !== rev) return;
+        const next = { ...r, corners: f.corners, sure: f.sure, cut: f.cut, thumb: made.thumb };
+        await db.putReceipt(next, { scan: made.jpeg, original: im.original }); Object.assign(r, { corners: next.corners, sure: next.sure, cut: next.cut, thumb: next.thumb });
+        if (location.hash === `#/r/${id}`) showScan(id);
+      }
+      r.readV = 6; await save(r);
+    } catch (e) { console.error(e); }
+  });
 }
 
 /** 카드 번호나 카테고리 기능이 생기기 전에 찍은 영수증에 그 값만 채운다. 금액은 건드리지 않는다. */
@@ -327,9 +350,10 @@ function hints(r) {
     else if (r.guessed.some((k) => k !== 'date')) a.push('색칠된 금액은 계산으로 추정한 값이에요. 영수증과 비교해 주세요.');
     if (isBalanced(r) === false) a.push(`소계, 세금, 팁을 더하면 ${money(sumOf(r))}인데 합계와 달라요.<button data-act="useSum">합계를 ${money(sumOf(r))}로 바꾸기</button>`);
     else if (differsFromPrinted(r)) a.push(`영수증에 인쇄된 합계는 ${money(r.printed)}예요. 잘못 읽은 금액이 있는지 봐 주세요.<button data-act="usePrinted">인쇄된 ${money(r.printed)} 쓰기</button>`);
-    if (r.guessed.includes('date')) a.push('날짜를 읽지 못해 오늘로 넣었어요.');
     m = a.join('<br>') + '<button data-act="checked">확인했어요</button>';
   }
+  // 날짜가 없는 건 확인할 일이 아니라 알려만 준다
+  if (!r.pending && !r.checked && r.guessed.includes('date')) m = `영수증에서 날짜를 못 찾아 넣은 날(${day(r)})로 적었어요.${m && `<br>${m}`}`;
   $('#note').innerHTML = m ? `<div class="note">${m}</div>` : '';
 }
 /** GST는 소계의 5%, 팁은 합계에서 나머지를 뺀 값 */
@@ -730,7 +754,8 @@ load().then(() => {
   fixNames();
   render();
   S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
-  S.receipts.filter((r) => !r.pending && !r.checked && (r.total === null || needsCheck(r)) && (r.readV || 1) < READ_V).forEach((r) => reread(r.id));
+  S.receipts.filter((r) => !r.pending && !r.checked && (r.total === null || needsCheck(r) || r.guessed.includes('date')) && (r.readV || 1) < READ_V).forEach((r) => reread(r.id));
+  fixScreens();
   fillOld();
   navigator.storage?.persist?.().catch(() => {});
 }).catch((e) => { console.error(e); app.innerHTML = '<p class="empty">저장소를 열 수 없어요. 개인정보 보호 모드라면 일반 모드로 열어 주세요.</p>'; });
