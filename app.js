@@ -127,7 +127,7 @@ async function capture(src, w, h) {
       id: uid(), folderId: S.saveTo, createdAt: now.getTime(), merchant: '', memo: '', card: '',
       date: new Date(now - now.getTimezoneOffset() * 6e4).toISOString().slice(0, 10),
       subtotal: null, gst: null, pst: null, tip: null, total: null,
-      guessed: [], edited: [], sure: found.sure, checked: false, pending: true, corners: found.corners.map((p) => ({ x: p.x * s, y: p.y * s })), thumb: made.thumb, rev: 0,
+      guessed: [], edited: [], sure: found.sure, cut: found.cut, checked: false, pending: true, corners: found.corners.map((p) => ({ x: p.x * s, y: p.y * s })), thumb: made.thumb, rev: 0,
     };
     await db.putReceipt(r, { scan: made.jpeg, original: await jpeg(keep, 0.82) });
     S.receipts.push(r);
@@ -157,7 +157,7 @@ async function fromFile(file) {
 
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
-const READ_V = 3; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const READ_V = 4; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id) {
   const r = receipt(id); r.pending = true; r.checked = false;
@@ -167,13 +167,13 @@ function reread(id) {
     try {
       const im = await db.get('images', id), c = await canvasOf(im.original);
       const px = pixels(c), found = detectCorners(px), far = Math.max(c.width, c.height) * 0.12;
-      // 예전 모서리와 많이 다르면 손으로 맞춘 것일 수 있으니 그대로 쓴다
-      const keep = r.manual || !found.sure || (r.sure && found.corners.some((p, i) => Math.hypot(p.x - r.corners[i].x, p.y - r.corners[i].y) > far));
-      const corners = keep ? r.corners : found.corners, sure = r.sure || found.sure, made = await scan(px, corners);
+      // 손으로 맞췄는지 기록하기 전 것은 예전 모서리와 많이 다르면 그대로 쓴다
+      const keep = r.manual || ((r.readV || 1) < 3 && (!found.sure || r.sure) && found.corners.some((p, i) => Math.hypot(p.x - r.corners[i].x, p.y - r.corners[i].y) > far));
+      const corners = keep ? r.corners : found.corners, sure = keep ? r.sure : found.sure, cut = keep ? !!r.cut : found.cut, made = await scan(px, corners);
       if (receipt(id) !== r || r.rev !== rev) return;
-      const next = { ...r, corners, sure, thumb: made.thumb };
+      const next = { ...r, corners, sure, cut, thumb: made.thumb };
       await db.putReceipt(next, { scan: made.jpeg, original: im.original });
-      Object.assign(r, { corners, sure, thumb: next.thumb });
+      Object.assign(r, { corners, sure, cut, thumb: next.thumb });
       if (location.hash === `#/r/${id}`) showScan(id);
     } catch (e) { console.error(e); }
   });
@@ -311,7 +311,8 @@ function hints(r) {
   else if (needsCheck(r)) {
     const a = [];
     if (!r.sure) a.push('영수증 모서리를 못 찾아 사진 전체를 저장했어요. 위의 ‘모서리 조정’으로 잘라 주세요.');
-    if (r.total === null) a.push('합계를 읽지 못했어요. 영수증이 화면에 꽉 차게, 밝은 곳에서 찍으면 잘 읽혀요.<button data-act="reread">다시 읽기</button>');
+    if (r.cut && r.total === null) a.push('영수증 끝이 사진 밖으로 나가 합계가 안 보여요. 끝까지 나오게 다시 찍어 주세요.');
+    else if (r.total === null) a.push('합계를 읽지 못했어요. 영수증이 화면에 꽉 차게, 밝은 곳에서 찍으면 잘 읽혀요.<button data-act="reread">다시 읽기</button>');
     else if (r.guessed.some((k) => k !== 'date')) a.push('색칠된 금액은 계산으로 추정한 값이에요. 영수증과 비교해 주세요.');
     if (isBalanced(r) === false) a.push(`소계, 세금, 팁을 더하면 ${money(sumOf(r))}인데 합계와 달라요.<button data-act="useSum">합계를 ${money(sumOf(r))}로 바꾸기</button>`);
     else if (differsFromPrinted(r)) a.push(`영수증에 인쇄된 합계는 ${money(r.printed)}예요. 잘못 읽은 금액이 있는지 봐 주세요.<button data-act="usePrinted">인쇄된 ${money(r.printed)} 쓰기</button>`);
@@ -346,7 +347,7 @@ function setField(r, k, v) {
 /* ---------- 모서리 조정 ---------- */
 async function crop(id) {
   const r = receipt(id);
-  app.innerHTML = `<section class="crop"><p>네 점을 영수증 모서리에 맞춰 주세요</p><div class="stage"><canvas></canvas><svg><polygon></polygon>${'<circle r="17"></circle>'.repeat(4)}</svg></div>
+  app.innerHTML = `<section class="crop"><p>점은 모서리에, 막대는 옆선에 맞춰 주세요</p><div class="stage"><canvas></canvas><svg><path class="dim"></path><polygon></polygon>${'<line></line>'.repeat(4)}${'<circle r="13"></circle>'.repeat(4)}</svg><canvas class="loupe" hidden></canvas></div>
     <div class="row"><button class="btn sub" data-c="cancel">취소</button><button class="btn sub" data-c="rotate">↻ 회전</button><button class="btn sub" data-c="full">전체</button></div>
     <div class="row"><button class="btn" data-c="ok">이대로 자르기</button></div></section>`;
   let gone = false; const ac = new AbortController();
@@ -358,16 +359,30 @@ async function crop(id) {
   if (gone) return;
   const W = img.naturalWidth, H = img.naturalHeight, src = document.createElement('canvas');
   src.width = W; src.height = H; src.getContext('2d').drawImage(img, 0, 0);
-  const stage = $('.stage'), cv = $('canvas', stage), dots = [...stage.querySelectorAll('circle')], poly = $('polygon', stage);
-  let pts = r.corners.map((p) => ({ ...p })), turn = 0, box, drag = -1;
+  const stage = $('.stage'), cv = $('canvas', stage), dots = [...stage.querySelectorAll('circle')], bars = [...stage.querySelectorAll('line')], poly = $('polygon', stage), dim = $('.dim', stage), loupe = $('.loupe', stage);
+  let pts = r.corners.map((p) => ({ ...p })), turn = 0, box, drag = null;
 
   // turn: 화면에 보여 줄 때의 90도 회전 횟수. pts는 항상 원본 좌표
   const toView = ({ x, y }) => { const u = x / W, v = y / H; const [a, b] = [[u, v], [1 - v, u], [1 - u, 1 - v], [v, 1 - u]][turn]; return { x: box.x + a * box.w, y: box.y + b * box.h }; };
   const toSrc = (X, Y) => { const a = Math.min(1, Math.max(0, (X - box.x) / box.w)), b = Math.min(1, Math.max(0, (Y - box.y) / box.h)); const [u, v] = [[a, b], [b, 1 - a], [1 - a, 1 - b], [1 - b, a]][turn]; return { x: u * (W - 1), y: v * (H - 1) }; };
-  const marks = () => { const v = pts.map(toView); dots.forEach((d, i) => { d.setAttribute('cx', v[i].x); d.setAttribute('cy', v[i].y); }); poly.setAttribute('points', v.map((p) => `${p.x},${p.y}`).join(' ')); };
+  const marks = () => { const v = pts.map(toView); dots.forEach((d, i) => { d.setAttribute('cx', v[i].x); d.setAttribute('cy', v[i].y); }); poly.setAttribute('points', v.map((p) => `${p.x},${p.y}`).join(' '));
+    dim.setAttribute('d', `M${box.x} ${box.y}h${box.w}v${box.h}h${-box.w}zM${v.map((p) => `${p.x} ${p.y}`).join('L')}z`);
+    bars.forEach((l, i) => { const a = v[i], b = v[(i + 1) % 4], L = Math.hypot(b.x - a.x, b.y - a.y) || 1, x = (a.x + b.x) / 2, y = (a.y + b.y) / 2, dx = (b.x - a.x) / L * 15, dy = (b.y - a.y) / L * 15; l.setAttribute('x1', x - dx); l.setAttribute('y1', y - dy); l.setAttribute('x2', x + dx); l.setAttribute('y2', y + dy); });
+  };
+  // 손가락에 가리지 않게 만지는 곳을 위쪽 귀퉁이에 크게 보여 준다
+  const zoom = (p) => {
+    const size = 132, dpr = Math.min(3, devicePixelRatio), b = stage.getBoundingClientRect(), g = loupe.getContext('2d');
+    loupe.hidden = false; loupe.width = loupe.height = size * dpr;
+    loupe.style.left = p.x < b.width / 2 ? `${b.width - size}px` : '0';
+    g.scale(dpr, dpr); g.fillStyle = '#000'; g.fillRect(0, 0, size, size);
+    const k = 2.5, d = cv.width / b.width; // 화면보다 2.5배 크게
+    g.drawImage(cv, (p.x - size / 2 / k) * d, (p.y - size / 2 / k) * d, size / k * d, size / k * d, 0, 0, size, size);
+    g.beginPath(); pts.map(toView).forEach((q, i) => g[i ? 'lineTo' : 'moveTo']((q.x - p.x) * k + size / 2, (q.y - p.y) * k + size / 2)); g.closePath();
+    g.strokeStyle = '#5cc79a'; g.lineWidth = 2; g.stroke();
+  };
   const draw = () => {
     const b = stage.getBoundingClientRect(), side = turn % 2, iw = side ? H : W, ih = side ? W : H;
-    const k = Math.min((b.width - 24) / iw, (b.height - 24) / ih), dpr = Math.min(3, devicePixelRatio);
+    const k = Math.min((b.width - 32) / iw, (b.height - 32) / ih), dpr = Math.min(3, devicePixelRatio);
     box = { w: iw * k, h: ih * k }; box.x = (b.width - box.w) / 2; box.y = (b.height - box.h) / 2;
     cv.width = b.width * dpr; cv.height = b.height * dpr;
     const g = cv.getContext('2d'); g.scale(dpr, dpr); g.translate(b.width / 2, b.height / 2); g.rotate(turn * Math.PI / 2);
@@ -375,12 +390,29 @@ async function crop(id) {
     marks();
   };
   const local = (e) => { const b = stage.getBoundingClientRect(); return [e.clientX - b.left, e.clientY - b.top]; };
+  // 만진 자리로 점이 튀지 않게, 손가락이 움직인 만큼만 옮긴다
+  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
   stage.onpointerdown = (e) => {
-    const [x, y] = local(e), d = pts.map(toView).map((p) => Math.hypot(p.x - x, p.y - y)), m = Math.min(...d);
-    if (m < 60) { drag = d.indexOf(m); stage.setPointerCapture(e.pointerId); }
+    if (drag) return;
+    const [x, y] = local(e), v = pts.map(toView), near = (ps) => { const d = ps.map((p) => Math.hypot(p.x - x, p.y - y)), m = Math.min(...d); return [m, d.indexOf(m)]; };
+    const [dc, c] = near(v), [db, b] = near(v.map((p, i) => mid(p, v[(i + 1) % 4])));
+    if (Math.min(dc, db) > 60) return;
+    drag = { id: e.pointerId, x, y, v, on: dc <= db + 8 ? [c] : [b, (b + 1) % 4] };
+    stage.setPointerCapture(e.pointerId); stage.onpointermove(e);
   };
-  stage.onpointermove = (e) => { if (drag >= 0) { pts[drag] = toSrc(...local(e)); marks(); } };
-  stage.onpointerup = stage.onpointercancel = () => { drag = -1; };
+  stage.onpointermove = (e) => {
+    if (drag?.id !== e.pointerId) return;
+    const [x, y] = local(e), { v, on } = drag; let dx = x - drag.x, dy = y - drag.y;
+    if (on.length === 2) { // 옆선은 바깥이나 안쪽으로만
+      const a = v[on[0]], b = v[on[1]], L = Math.hypot(b.x - a.x, b.y - a.y) || 1, nx = (b.y - a.y) / L, ny = (a.x - b.x) / L, d = dx * nx + dy * ny;
+      dx = nx * d; dy = ny * d;
+    }
+    for (const i of on) pts[i] = toSrc(v[i].x + dx, v[i].y + dy);
+    marks(); const now = on.map((i) => toView(pts[i])); zoom(on.length === 2 ? mid(...now) : now[0]);
+  };
+  stage.onpointerup = stage.onpointercancel = (e) => { if (drag?.id === e.pointerId) { drag = null; loupe.hidden = true; } };
+  // 아이폰에서 화면이 밀리거나 뒤로 가기가 되지 않게
+  stage.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
   addEventListener('resize', draw, { signal: ac.signal });
   $('.crop').onclick = async (e) => {
     const b = e.target.closest('[data-c]'), c = b?.dataset.c;
@@ -394,7 +426,7 @@ async function crop(id) {
       await new Promise((ok) => setTimeout(ok, 30));
       try {
         const made = await scan(pixels(src), pts);
-        const next = { ...r, corners: pts, thumb: made.thumb, sure: true, manual: true, pending: true, checked: false, rev: r.rev + 1 };
+        const next = { ...r, corners: pts, thumb: made.thumb, sure: true, cut: false, manual: true, pending: true, checked: false, rev: r.rev + 1 };
         await db.putReceipt(next, { scan: made.jpeg, original: im.original });
         Object.assign(r, next); readQueue(id);
         if (!gone) history.back();
