@@ -1,6 +1,6 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
-import { NO_SHOP, mergeReads, joinReceipts, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, fillTaxes, noItems } from './lib/parse.js';
+import { NO_SHOP, mergeReads, joinReceipts, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, isItem, fillTaxes, noItems } from './lib/parse.js';
 import { isScreen, isDarkShot, detectCorners, flatten, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
 import { readText, readParts, readMarks } from './lib/ocr.js';
 import { CATS, catOf, classify, findMark, learned, isMall, merchantKey, breakdown, storeName } from './lib/category.js';
@@ -66,11 +66,13 @@ function home() {
     <div id="recent"></div>${dock('영수증 찍기')}</section>`;
   drawHome();
 }
+// 위에서 고른 폴더(안에 든 폴더까지)만 보여 준다
 function drawHome() {
   const now = new Date(), m = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  const spent = S.receipts.filter((r) => r.date.startsWith(m)).reduce((n, r) => n + (r.total || 0), 0), list = [...S.receipts].sort(newest).slice(0, 5);
-  $('#recent').innerHTML = `<div class="sum"><span class="muted">${now.getMonth() + 1}월에 쓴 돈</span><strong class="num">${money(spent)}</strong></div>
-    ${list.length ? `<h2>최근 영수증</h2><div class="list">${list.map((r) => recRow(r)).join('')}</div>` : '<p class="empty">아직 영수증이 없어요.<br>아래 버튼으로 첫 영수증을 찍어 보세요.</p>'}`;
+  const ids = F.withDescendants(S.folders, S.saveTo), mine = S.receipts.filter((r) => ids.includes(r.folderId)), name = esc(folder(S.saveTo).name);
+  const spent = mine.filter((r) => r.date.startsWith(m)).reduce((n, r) => n + (r.total || 0), 0), list = mine.sort(newest).slice(0, 5);
+  $('#recent').innerHTML = `<div class="sum"><span class="muted">${name}, ${now.getMonth() + 1}월에 쓴 돈</span><strong class="num">${money(spent)}</strong></div>
+    ${list.length ? `<h2>최근 영수증</h2><div class="list">${list.map((r) => recRow(r)).join('')}</div>` : S.receipts.length ? `<p class="empty">${name} 폴더에는 아직 영수증이 없어요.</p>` : '<p class="empty">아직 영수증이 없어요.<br>아래 버튼으로 첫 영수증을 찍어 보세요.</p>'}`;
 }
 
 /* ---------- 앱 카메라 (빠르게 찍기) ---------- */
@@ -250,7 +252,7 @@ async function readMark(r) {
 function fixNames() {
   for (const r of S.receipts) {
     if (r.pending || !r.text || r.edited.includes('merchant')) continue;
-    const name = storeName(r.text, r.merchant), next = isJunk(name) ? '' : name;
+    const name = storeName(r.text, r.merchant), next = isJunk(name) || (name === r.merchant && isItem(r.text, name)) ? '' : name;
     if (next === r.merchant) continue;
     r.merchant = next; guessCat(r); save(r);
   }
@@ -604,7 +606,7 @@ function saveToDialog() {
   dlg.innerHTML = `<h2>어느 폴더에 저장할까요?</h2><ul class="tree">${F.flatten(S.folders).map((f) => `<li style="padding-left:${Math.min(f.depth, 4) * 22}px"><button class="open" data-id="${esc(f.id)}"><span class="emoji">${esc(f.emoji)}</span><span class="grow"><b>${esc(f.name)}</b></span>${f.id === S.saveTo ? '<span class="here">✓</span>' : ''}</button></li>`).join('')}</ul><div class="row" style="margin-top:14px"><button class="btn sub" data-d="close">닫기</button></div>`;
   dlg.onclick = (e) => {
     const b = e.target.closest('button'); if (!b) return;
-    if (b.dataset.id) { setSaveTo(b.dataset.id); const p = $('[data-act=saveTo]'); if (p) p.innerHTML = saveInto(); }
+    if (b.dataset.id) { setSaveTo(b.dataset.id); const p = $('[data-act=saveTo]'); if (p) p.innerHTML = saveInto(); if ($('#recent')) drawHome(); }
     dlg.close();
   };
   dlg.showModal();
