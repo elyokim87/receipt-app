@@ -1,8 +1,8 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
-import { mergeReads, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, fillTaxes, noItems } from './lib/parse.js';
+import { NO_SHOP, mergeReads, joinReceipts, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, fillTaxes, noItems } from './lib/parse.js';
 import { isScreen, isDarkShot, detectCorners, flatten, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
-import { readText, readMarks } from './lib/ocr.js';
+import { readText, readParts, readMarks } from './lib/ocr.js';
 import { CATS, catOf, classify, findMark, learned, isMall, merchantKey, breakdown, storeName } from './lib/category.js';
 import { exportBackup, importBackup } from './lib/backup.js';
 import { periods, byDate, imageFiles, pdfFile } from './lib/share.js';
@@ -22,7 +22,7 @@ const folder = (id) => S.folders.find((f) => f.id === id);
 const receipt = (id) => S.receipts.find((r) => r.id === id);
 const label = (f) => `${f.emoji} ${f.name}`;
 const go = (h) => { if (location.hash === h) render(); else location.hash = h; };
-const needsCheck = (r) => !r.checked && !r.pending && (!r.sure || r.guessed.some((k) => k !== 'date') || isBalanced(r) === false || differsFromPrinted(r));
+const needsCheck = (r) => !r.checked && !r.pending && (!r.sure || !!r.sum || r.guessed.some((k) => k !== 'date') || isBalanced(r) === false || differsFromPrinted(r));
 
 const ICONS = {
   cam: '<path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h1.7l1.3-2h7l1.3 2h1.7A2.5 2.5 0 0 1 21 8.5v8a2.5 2.5 0 0 1-2.500 2.500h-13A2.500 2.500 0 0 1 3 16.500z"/><circle cx="12" cy="12.300" r="3.700"/>',
@@ -120,7 +120,7 @@ async function capture(src, w, h) {
     c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
     $('#busy').hidden = false;
     await new Promise((r) => setTimeout(r, 30));
-    const px = pixels(c), found = detectCorners(px), made = await scan(px, found.corners);
+    const px = pixels(c), found = detectCorners(px), made = await scan(px, found.corners, found.papers);
     // 보정은 최대 화질로 하고, 원본은 저장 공간을 아끼려고 조금 줄여 보관한다
     const s = Math.min(1, 3000 / Math.max(c.width, c.height)), keep = document.createElement('canvas');
     keep.width = Math.round(c.width * s); keep.height = Math.round(c.height * s); keep.getContext('2d').drawImage(c, 0, 0, keep.width, keep.height);
@@ -129,7 +129,7 @@ async function capture(src, w, h) {
       id: uid(), folderId: S.saveTo, createdAt: now.getTime(), merchant: '', memo: '', card: '',
       date: dayOf(now),
       subtotal: null, gst: null, pst: null, tip: null, total: null,
-      guessed: [], edited: [], sure: found.sure, cut: found.cut, checked: false, pending: true, corners: found.corners.map((p) => ({ x: p.x * s, y: p.y * s })), thumb: made.thumb, rev: 0,
+      guessed: [], edited: [], sure: found.sure, cut: found.cut, parts: made.parts, checked: false, pending: true, corners: found.corners.map((p) => ({ x: p.x * s, y: p.y * s })), thumb: made.thumb, rev: 0,
     };
     await db.putReceipt(r, { scan: made.jpeg, original: await jpeg(keep, 0.82) });
     S.receipts.push(r);
@@ -141,13 +141,15 @@ async function capture(src, w, h) {
 
 const pixels = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height);
 const jpeg = (c, q) => new Promise((ok, no) => c.toBlob((b) => (b ? b.arrayBuffer().then(ok, no) : no(new Error('사진 변환 실패'))), 'image/jpeg', q));
-async function scan(px, corners) {
-  const bw = flatten(px, corners);
+/** papers: 사진 속 영수증마다의 자리. 잘라낸 네모 안에 있는 것만 따로 읽는다 */
+async function scan(px, corners, papers = detectCorners(px).papers) {
+  const inside = (q) => { const x = q.reduce((n, p) => n + p.x, 0) / 4, y = q.reduce((n, p) => n + p.y, 0) / 4; return corners.every((a, i) => { const b = corners[(i + 1) % 4]; return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) > 0; }); };
+  const bw = flatten(px, corners, papers.filter(inside));
   const c = document.createElement('canvas'); c.width = bw.w; c.height = bw.h;
   c.getContext('2d').putImageData(new ImageData(toRGBA(bw), bw.w, bw.h), 0, 0);
   const t = document.createElement('canvas'); t.width = 126; t.height = Math.max(1, Math.min(320, Math.round(126 * bw.h / bw.w)));
   t.getContext('2d').drawImage(c, 0, 0, bw.w, Math.min(bw.h, bw.w * t.height / t.width), 0, 0, t.width, t.height);
-  return { jpeg: await jpeg(c, 0.8), thumb: t.toDataURL('image/jpeg', 0.7) };
+  return { parts: bw.parts, jpeg: await jpeg(c, 0.8), thumb: t.toDataURL('image/jpeg', 0.7) };
 }
 async function fromFile(file) {
   const url = URL.createObjectURL(file), img = new Image();
@@ -159,7 +161,7 @@ async function fromFile(file) {
 
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
-const READ_V = 6; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const READ_V = 7; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id) {
   const r = receipt(id); r.pending = true; r.checked = false;
@@ -171,11 +173,11 @@ function reread(id) {
       const px = pixels(c), found = detectCorners(px), far = Math.max(c.width, c.height) * 0.12;
       // 손으로 맞췄는지 기록하기 전 것은 예전 모서리와 많이 다르면 그대로 쓴다
       const keep = r.manual || ((r.readV || 1) < 3 && (!found.sure || r.sure) && found.corners.some((p, i) => Math.hypot(p.x - r.corners[i].x, p.y - r.corners[i].y) > far));
-      const corners = keep ? r.corners : found.corners, sure = keep ? r.sure : found.sure, cut = keep ? !!r.cut : found.cut, made = await scan(px, corners);
+      const corners = keep ? r.corners : found.corners, sure = keep ? r.sure : found.sure, cut = keep ? !!r.cut : found.cut, made = await scan(px, corners, found.papers), parts = made.parts;
       if (receipt(id) !== r || r.rev !== rev) return;
-      const next = { ...r, corners, sure, cut, thumb: made.thumb };
+      const next = { ...r, corners, sure, cut, parts, thumb: made.thumb };
       await db.putReceipt(next, { scan: made.jpeg, original: im.original });
-      Object.assign(r, { corners, sure, cut, thumb: next.thumb });
+      Object.assign(r, { corners, sure, cut, parts, thumb: next.thumb });
       if (location.hash === `#/r/${id}`) showScan(id);
     } catch (e) { console.error(e); }
   });
@@ -187,14 +189,15 @@ function readQueue(id) {
     const rev = r.rev; let p = null;
     try {
       const img = await db.get('images', id);
-      const read = await readText(new Blob([img.scan], { type: 'image/jpeg' }), readScore);
-      p = { ...mergeReads(read.texts, dayOf(r.createdAt)), card: cardOf(read.cardLines), text: read.texts.join('\n').slice(0, 8000) };
+      const reads = await readParts(new Blob([img.scan], { type: 'image/jpeg' }), readScore, r.parts);
+      p = joinReceipts(reads.map((x) => ({ ...mergeReads(x.texts, dayOf(r.createdAt)), card: cardOf(x.cardLines), text: x.texts.join('\n').slice(0, 8000) })));
+      p.text = reads.flatMap((x) => x.texts).join('\n').slice(0, 8000);
     } catch (e) { console.error(e); }
     // 그 사이 지웠거나 모서리를 다시 잡았으면 버린다
     if (receipt(id) !== r || r.rev !== rev) return;
     if (p) {
       for (const k of ['subtotal', 'gst', 'pst', 'tip', 'total', 'date', 'merchant', 'card']) if (!r.edited.includes(k)) r[k] = p[k];
-      r.printed = p.total;
+      r.printed = p.total; r.sum = p.sum;
       if (!r.edited.includes('total')) r.total = settleTotal(r);
       r.guessed = p.guessed.filter((k) => !r.edited.includes(k));
     } else if (r.total === null) r.guessed = ['total'];
@@ -263,7 +266,7 @@ function fixScreens() {
       const im = await db.get('images', id), px = pixels(await canvasOf(im.original));
       const f = isScreen(px) && detectCorners(px);
       if (f && isDarkShot(px, f.corners)) {
-        const made = await scan(px, f.corners); if (receipt(id) !== r || r.rev !== rev) return;
+        const made = await scan(px, f.corners, []); if (receipt(id) !== r || r.rev !== rev) return;
         const next = { ...r, corners: f.corners, sure: f.sure, cut: f.cut, thumb: made.thumb };
         await db.putReceipt(next, { scan: made.jpeg, original: im.original }); Object.assign(r, { corners: next.corners, sure: next.sure, cut: next.cut, thumb: next.thumb });
         if (location.hash === `#/r/${id}`) showScan(id);
@@ -316,7 +319,7 @@ function detail(id) {
     <div class="f"><label id="cat-l">카테고리</label><div class="cats" role="group" aria-labelledby="cat-l">${CATS.map((c) => `<button data-act="setCat" data-c="${c.id}" aria-pressed="false">${c.name}</button>`).join('')}</div></div>
     <div class="f"><label for="i-memo">메모 (무슨 지출이었나요?)</label><textarea id="i-memo" data-k="memo" placeholder="예: 고객 점심"></textarea></div>
     <div class="f"><label for="i-folder">폴더</label><select id="i-folder" data-k="folderId">${options(r.folderId)}</select></div>
-    <div class="row f"><div><label for="i-merchant">가게</label><input id="i-merchant" data-k="merchant" autocomplete="off"></div><div><label for="i-date">날짜</label><input id="i-date" data-k="date" type="date"></div></div>
+    <div class="row f"><div><label for="i-merchant">가게</label><input id="i-merchant" data-k="merchant" autocomplete="off" placeholder="${NO_SHOP}"></div><div><label for="i-date">날짜</label><input id="i-date" data-k="date" type="date"></div></div>
     <div class="f"><label for="i-card">카드 뒤 4자리</label><input id="i-card" data-k="card" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="영수증에 없으면 비워 두세요"></div>
     <button class="btn bad" data-act="delReceipt">영수증 삭제</button>
     ${dock(`${folder(S.saveTo).name}에 찍기`)}</section>`;
@@ -336,7 +339,7 @@ function fillDetail(r) {
 }
 const day = (r) => `${+r.date.slice(5, 7)}월 ${+r.date.slice(8, 10)}일`;
 function hints(r) {
-  $('#who').textContent = [r.merchant, day(r)].filter(Boolean).join(', ');
+  $('#who').textContent = [r.merchant || (!r.pending && NO_SHOP), day(r)].filter(Boolean).join(', ');
   for (const [k] of FIELDS) $(`[data-f=${k}]`).classList.toggle('guess', !r.checked && r.guessed.includes(k));
   $('[data-k=gst].calc').hidden = r.pending || r.gst !== null || calc(r, 'gst') === null;
   $('[data-k=tip].calc').hidden = r.pending || r.tip !== null || calc(r, 'tip') === null;
@@ -348,6 +351,7 @@ function hints(r) {
     if (r.cut && r.total === null) a.push('영수증 끝이 사진 밖으로 나가 합계가 안 보여요. 끝까지 나오게 다시 찍어 주세요.');
     else if (r.total === null) a.push('합계를 읽지 못했어요. 영수증이 화면에 꽉 차게, 밝은 곳에서 찍으면 잘 읽혀요.<button data-act="reread">다시 읽기</button>');
     else if (r.guessed.some((k) => k !== 'date')) a.push('색칠된 금액은 계산으로 추정한 값이에요. 영수증과 비교해 주세요.');
+    if (r.sum) { const ok = r.sum.filter((v) => v !== null), list = ok.map((v) => money(v)).join(' + '); a.push(ok.length < r.sum.length ? `영수증이 ${r.sum.length}장인데 ${r.sum.length - ok.length}장은 합계를 못 읽었어요. ${list}만 들어 있어요.` : `영수증 ${r.sum.length}장을 더했어요: ${list}`); }
     if (isBalanced(r) === false) a.push(`소계, 세금, 팁을 더하면 ${money(sumOf(r))}인데 합계와 달라요.<button data-act="useSum">합계를 ${money(sumOf(r))}로 바꾸기</button>`);
     else if (differsFromPrinted(r)) a.push(`영수증에 인쇄된 합계는 ${money(r.printed)}예요. 잘못 읽은 금액이 있는지 봐 주세요.<button data-act="usePrinted">인쇄된 ${money(r.printed)} 쓰기</button>`);
     m = a.join('<br>') + '<button data-act="checked">확인했어요</button>';
@@ -412,7 +416,7 @@ async function crop(id) {
   const W = img.naturalWidth, H = img.naturalHeight, src = document.createElement('canvas');
   src.width = W; src.height = H; src.getContext('2d').drawImage(img, 0, 0);
   const stage = $('.stage'), cv = $('canvas', stage), dots = [...stage.querySelectorAll('circle')], bars = [...stage.querySelectorAll('line')], poly = $('polygon', stage), dim = $('.dim', stage), loupe = $('.loupe', stage);
-  let pts = r.corners.map((p) => ({ ...p })), turn = 0, box, drag = null;
+  let pts = r.corners.map((p) => ({ x: Math.max(0, Math.min(W - 1, p.x)), y: Math.max(0, Math.min(H - 1, p.y)) })), turn = 0, box, drag = null;
 
   // turn: 화면에 보여 줄 때의 90도 회전 횟수. pts는 항상 원본 좌표
   const toView = ({ x, y }) => { const u = x / W, v = y / H; const [a, b] = [[u, v], [1 - v, u], [1 - u, 1 - v], [v, 1 - u]][turn]; return { x: box.x + a * box.w, y: box.y + b * box.h }; };
@@ -478,7 +482,7 @@ async function crop(id) {
       await new Promise((ok) => setTimeout(ok, 30));
       try {
         const made = await scan(pixels(src), pts);
-        const next = { ...r, corners: pts, thumb: made.thumb, sure: true, cut: false, manual: true, pending: true, checked: false, rev: r.rev + 1 };
+        const next = { ...r, corners: pts, parts: made.parts, thumb: made.thumb, sure: true, cut: false, manual: true, pending: true, checked: false, rev: r.rev + 1 };
         await db.putReceipt(next, { scan: made.jpeg, original: im.original });
         Object.assign(r, next); readQueue(id);
         if (!gone) history.back();
@@ -491,7 +495,8 @@ async function crop(id) {
 /* ---------- 폴더 ---------- */
 let editing = false, query = '';
 const sumText = (t) => [['GST', t.gst], ['PST', t.pst], ['팁', t.tip]].filter((x) => x[1]).map(([n, v]) => `<span>${n} <span class="num">${money(v)}</span></span>`).join('');
-const recRow = (r, where) => `<button class="rec" data-act="open" data-id="${esc(r.id)}"><span class="grow"><b>${esc(r.merchant || (r.pending ? '새 영수증' : '가게 이름 없음'))}</b><span class="muted">${esc([day(r), !r.pending && r.cat !== undefined && catOf(r.cat).name, r.memo.trim().split('\n')[0], r.card && `카드 ${r.card}`, where && label(folder(r.folderId))].filter(Boolean).join(', '))}</span></span><span class="end"><span class="num">${r.pending ? '읽는 중' : r.total === null ? '–' : money(r.total)}</span>${needsCheck(r) ? '<span class="tag">확인 필요</span>' : ''}</span></button>`;
+const shopName = (r) => r.merchant || (r.pending ? '새 영수증' : NO_SHOP);
+const recRow = (r, where) => `<button class="rec" data-act="open" data-id="${esc(r.id)}"><span class="grow"><b>${esc(shopName(r))}</b><span class="muted">${esc([day(r), !r.pending && r.cat !== undefined && catOf(r.cat).name, r.memo.trim().split('\n')[0], r.card && `카드 ${r.card}`, where && label(folder(r.folderId))].filter(Boolean).join(', '))}</span></span><span class="end"><span class="num">${r.pending ? '읽는 중' : r.total === null ? '–' : money(r.total)}</span>${needsCheck(r) ? '<span class="tag">확인 필요</span>' : ''}</span></button>`;
 const newest = (a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt;
 
 function folderList() {
@@ -506,7 +511,7 @@ function folderList() {
 function drawList() {
   const q = query.trim().toLowerCase();
   if (q) {
-    const hit = S.receipts.filter((r) => [r.memo, r.merchant, r.card, plain(r.total), r.date].join('\n').toLowerCase().includes(q)).sort(newest);
+    const hit = S.receipts.filter((r) => [r.memo, shopName(r), r.card, plain(r.total), r.date].join('\n').toLowerCase().includes(q)).sort(newest);
     $('#list').innerHTML = hit.length ? `<div class="list">${hit.map((r) => recRow(r, true)).join('')}</div>` : '<p class="empty">찾는 영수증이 없어요</p>';
     return;
   }
