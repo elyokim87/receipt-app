@@ -22,7 +22,7 @@ const folder = (id) => S.folders.find((f) => f.id === id);
 const receipt = (id) => S.receipts.find((r) => r.id === id);
 const label = (f) => `${f.emoji} ${f.name}`;
 const go = (h) => { if (location.hash === h) render(); else location.hash = h; };
-const needsCheck = (r) => !r.checked && !r.pending && (!r.sure || !!r.sum || r.guessed.some((k) => k !== 'date') || isBalanced(r) === false || differsFromPrinted(r));
+const needsCheck = (r) => !r.checked && !r.pending && (!r.sure || !!r.pair || r.guessed.some((k) => k !== 'date') || isBalanced(r) === false || differsFromPrinted(r));
 
 const ICONS = {
   cam: '<path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h1.7l1.3-2h7l1.3 2h1.7A2.5 2.5 0 0 1 21 8.5v8a2.5 2.5 0 0 1-2.500 2.500h-13A2.500 2.500 0 0 1 3 16.500z"/><circle cx="12" cy="12.300" r="3.700"/>',
@@ -161,7 +161,7 @@ async function fromFile(file) {
 
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
-const READ_V = 7; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const READ_V = 8; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id) {
   const r = receipt(id); r.pending = true; r.checked = false;
@@ -197,7 +197,7 @@ function readQueue(id) {
     if (receipt(id) !== r || r.rev !== rev) return;
     if (p) {
       for (const k of ['subtotal', 'gst', 'pst', 'tip', 'total', 'date', 'merchant', 'card']) if (!r.edited.includes(k)) r[k] = p[k];
-      r.printed = p.total; r.sum = p.sum;
+      r.printed = p.total; r.pair = p.pair; delete r.sum;
       if (!r.edited.includes('total')) r.total = settleTotal(r);
       r.guessed = p.guessed.filter((k) => !r.edited.includes(k));
     } else if (r.total === null) r.guessed = ['total'];
@@ -351,7 +351,9 @@ function hints(r) {
     if (r.cut && r.total === null) a.push('영수증 끝이 사진 밖으로 나가 합계가 안 보여요. 끝까지 나오게 다시 찍어 주세요.');
     else if (r.total === null) a.push('합계를 읽지 못했어요. 영수증이 화면에 꽉 차게, 밝은 곳에서 찍으면 잘 읽혀요.<button data-act="reread">다시 읽기</button>');
     else if (r.guessed.some((k) => k !== 'date')) a.push('색칠된 금액은 계산으로 추정한 값이에요. 영수증과 비교해 주세요.');
-    if (r.sum) { const ok = r.sum.filter((v) => v !== null), list = ok.map((v) => money(v)).join(' + '); a.push(ok.length < r.sum.length ? `영수증이 ${r.sum.length}장인데 ${r.sum.length - ok.length}장은 합계를 못 읽었어요. ${list}만 들어 있어요.` : `영수증 ${r.sum.length}장을 더했어요: ${list}`); }
+    if (r.pair === 'slip') a.push('두 장 중 카드 전표의 금액을 못 읽었어요. 팁이 있으면 적어 주세요.');
+    else if (r.pair === 'bill') a.push('두 장 중 항목 영수증의 금액을 못 읽었어요. 소계와 세금을 적어 주세요.');
+    else if (r.pair) a.push(`항목 영수증은 ${money(r.pair[0])}, 카드 전표는 ${money(r.pair[1])}예요. 맞는 금액으로 고쳐 주세요.`);
     if (isBalanced(r) === false) a.push(`소계, 세금, 팁을 더하면 ${money(sumOf(r))}인데 합계와 달라요.<button data-act="useSum">합계를 ${money(sumOf(r))}로 바꾸기</button>`);
     else if (differsFromPrinted(r)) a.push(`영수증에 인쇄된 합계는 ${money(r.printed)}예요. 잘못 읽은 금액이 있는지 봐 주세요.<button data-act="usePrinted">인쇄된 ${money(r.printed)} 쓰기</button>`);
     m = a.join('<br>') + '<button data-act="checked">확인했어요</button>';
@@ -759,7 +761,7 @@ load().then(() => {
   fixNames();
   render();
   S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
-  S.receipts.filter((r) => !r.pending && !r.checked && (r.total === null || needsCheck(r) || r.guessed.includes('date')) && (r.readV || 1) < READ_V).forEach((r) => reread(r.id));
+  S.receipts.filter((r) => !r.pending && !r.checked && (r.total === null || r.sum || needsCheck(r) || r.guessed.includes('date')) && (r.readV || 1) < READ_V).forEach((r) => reread(r.id));
   fixScreens();
   fillOld();
   navigator.storage?.persist?.().catch(() => {});
