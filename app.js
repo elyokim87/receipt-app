@@ -1,9 +1,9 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
-import { mergeReads, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted } from './lib/parse.js';
+import { mergeReads, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk } from './lib/parse.js';
 import { detectCorners, flatten, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
 import { readText, readMarks } from './lib/ocr.js';
-import { CATS, catOf, classify, findMark, learned, isMall, merchantKey, breakdown } from './lib/category.js';
+import { CATS, catOf, classify, findMark, learned, isMall, merchantKey, breakdown, storeName } from './lib/category.js';
 import { exportBackup, importBackup } from './lib/backup.js';
 import { periods, byDate, imageFiles, pdfFile } from './lib/share.js';
 
@@ -216,6 +216,7 @@ function guessCat(r, mark = '') {
   const c = classify(r.text || '', r);
   // 쇼핑몰 이름만 찍혀 있거나 종이에 상표가 깔려 있으면 상표를 가게 이름으로 쓴다
   if (c.brand && !r.edited.includes('merchant') && (mark || !r.merchant || isMall(r.merchant))) r.merchant = c.brand.toUpperCase();
+  if (!r.edited.includes('merchant')) r.merchant = storeName(r.text || '', r.merchant);
   if (!r.edited.includes('cat')) r.cat = learned(S.receipts, r.merchant) || c.cat;
 }
 const canvasOf = async (buf) => {
@@ -237,6 +238,16 @@ async function readMark(r) {
     guessCat(r, mark);
     await save(r); refresh(r.id);
   } catch (e) { console.error(e); }
+}
+
+/** 이미 찍은 영수증의 뭉개진 가게 이름을 저장해 둔 글자로 바로잡는다. 직접 고친 이름과 금액은 건드리지 않는다. */
+function fixNames() {
+  for (const r of S.receipts) {
+    if (r.pending || !r.text || r.edited.includes('merchant')) continue;
+    const name = storeName(r.text, r.merchant), next = isJunk(name) ? '' : name;
+    if (next === r.merchant) continue;
+    r.merchant = next; guessCat(r); save(r);
+  }
 }
 
 /** 카드 번호나 카테고리 기능이 생기기 전에 찍은 영수증에 그 값만 채운다. 금액은 건드리지 않는다. */
@@ -699,6 +710,7 @@ async function load() {
 addEventListener('hashchange', render);
 load().then(() => {
   history.replaceState(null, '', '#/'); // 켤 때는 항상 첫 화면
+  fixNames();
   render();
   S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
   S.receipts.filter((r) => !r.pending && !r.checked && (r.total === null || needsCheck(r)) && (r.readV || 1) < READ_V).forEach((r) => reread(r.id));
