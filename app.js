@@ -1,6 +1,6 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
-import { mergeReads, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk } from './lib/parse.js';
+import { mergeReads, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, fillTaxes } from './lib/parse.js';
 import { detectCorners, flatten, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
 import { readText, readMarks } from './lib/ocr.js';
 import { CATS, catOf, classify, findMark, learned, isMall, merchantKey, breakdown, storeName } from './lib/category.js';
@@ -157,7 +157,7 @@ async function fromFile(file) {
 
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
-const READ_V = 4; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const READ_V = 5; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id) {
   const r = receipt(id); r.pending = true; r.checked = false;
@@ -342,16 +342,33 @@ function calc(r, k) {
   const left = r.total - r.subtotal - (r.gst || 0) - (r.pst || 0);
   return left > 0 ? left : null;
 }
+/** 소계와 합계를 둘 다 알게 되면 세금을 세율로 계산해 넣는다. 직접 고친 칸은 그대로 둔다. */
+function autoTax(r, k, v) {
+  if (k === 'total') r.typed = v;
+  if (k === 'tip' || v === null) return false;
+  const known = r.typed ?? r.printed ?? null; if (known === null) return false;
+  const base = { ...r };
+  if (k === 'subtotal' || k === 'total') for (const x of r.auto || []) if (x !== k && !r.edited.includes(x)) base[x] = null; // 전에 계산한 값은 새로
+  // 팁은 인쇄된 합계에 들어 있을 수도, 나중에 적었을 수도 있다
+  for (const total of new Set([known, known + (r.tip || 0)])) {
+    const f = fillTaxes({ ...base, total }, { strict: true });
+    if (!f.filled.length || f.filled.some((x) => r.edited.includes(x))) continue;
+    for (const [x] of FIELDS) r[x] = f.r[x];
+    r.auto = f.filled; r.guessed = [...new Set([...r.guessed.filter((x) => x !== 'total' && x !== k), ...f.filled])]; r.checked = false;
+    return true;
+  }
+  return false;
+}
 function setField(r, k, v) {
   r[k] = v;
   if (!r.edited.includes(k)) r.edited.push(k);
   r.guessed = r.guessed.filter((x) => x !== k);
-  // 소계, 세금, 팁을 고치면 합계도 따라 바뀐다
-  if (['subtotal', 'gst', 'pst', 'tip'].includes(k) && !r.pending && sumOf(r) !== null) {
-    r.total = settleTotal(r);
-    r.guessed = r.guessed.filter((x) => x !== 'total');
-    const el = $('#i-total'); if (el) el.value = plain(r.total);
+  if (FIELDS.some((f) => f[0] === k) && !r.pending && !autoTax(r, k, v)) {
+    // 소계, 세금, 팁을 고치면 합계도 따라 바뀐다
+    if (k !== 'total' && sumOf(r) !== null) { r.total = settleTotal(r); r.guessed = r.guessed.filter((x) => x !== 'total'); }
+    if (differsFromPrinted(r)) r.checked = false; // 확인한 뒤에 고쳐서 달라졌으면 다시 알려 준다
   }
+  for (const [f] of FIELDS) { const el = $(`#i-${f}`); if (el && f !== k) el.value = plain(r[f]); }
   save(r);
 }
 
