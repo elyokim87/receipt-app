@@ -1,7 +1,8 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
-import { NO_SHOP, sameCard, withHead, mergeReads, joinReceipts, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, isItem, fillTaxes, noItems } from './lib/parse.js';
+import { parseReceipt, NO_SHOP, sameCard, withHead, mergeReads, joinReceipts, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, isItem, fillTaxes, noItems } from './lib/parse.js';
 import { isScreen, isDarkShot, detectCorners, findPaper, flatten, unflatten, toGray, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
+import { bendOf, unbend } from './lib/bend.js';
 import { cutSides, fitText, isReceipt, trimTo } from './lib/trim.js';
 import { readText, readParts, readMarks } from './lib/ocr.js';
 import { CATS, catOf, classify, findMark, learned, isMall, merchantKey, breakdown, storeName } from './lib/category.js';
@@ -132,7 +133,7 @@ async function capture(src, w, h) {
       id: uid(), folderId: S.saveTo, createdAt: now.getTime(), merchant: '', memo: '', card: '',
       date: dayOf(now),
       subtotal: null, gst: null, pst: null, tip: null, total: null,
-      guessed: [], edited: [], sure: found.sure, cut: found.cut, parts: made.parts, lay: made.lay, checked: false, pending: true, corners: found.corners.map((p) => ({ x: p.x * s, y: p.y * s })), thumb: made.thumb, rev: 0,
+      guessed: [], edited: [], sure: found.sure, cut: found.cut, hue: !!found.hue, parts: made.parts, lay: made.lay, checked: false, pending: true, corners: found.corners.map((p) => ({ x: p.x * s, y: p.y * s })), thumb: made.thumb, rev: 0,
     };
     await db.putReceipt(r, { scan: made.jpeg, original: await jpeg(keep, 0.82) });
     S.receipts.push(r);
@@ -145,9 +146,10 @@ async function capture(src, w, h) {
 const pixels = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height);
 const jpeg = (c, q) => new Promise((ok, no) => c.toBlob((b) => (b ? b.arrayBuffer().then(ok, no) : no(new Error('사진 변환 실패'))), 'image/jpeg', q));
 /** papers: 사진 속 영수증마다의 자리. 잘라낸 네모 안에 있는 것만 따로 읽는다 */
-async function scan(px, corners, papers = detectCorners(px).papers) {
+async function scan(px, corners, papers = detectCorners(px).papers, last = false) { // last: 저장할 그림. 휜 종이까지 편다
   const inside = (q) => { const x = q.reduce((n, p) => n + p.x, 0) / 4, y = q.reduce((n, p) => n + p.y, 0) / 4; return corners.every((a, i) => { const b = corners[(i + 1) % 4]; return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) > 0; }); };
   const bw = flatten(px, corners, papers.filter(inside));
+  if (last && bw.parts?.length < 2) { const bend = bendOf(bw); if (bend) bw.g = unbend(bw, bend).g; }
   const c = document.createElement('canvas'); c.width = bw.w; c.height = bw.h;
   c.getContext('2d').putImageData(new ImageData(toRGBA(bw), bw.w, bw.h), 0, 0);
   const t = document.createElement('canvas'); t.width = 126; t.height = Math.max(1, Math.min(320, Math.round(126 * bw.h / bw.w)));
@@ -165,8 +167,8 @@ async function fromFile(file) {
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
 const named = (m, head) => ({ ...m, merchant: withHead(m.merchant, head) });
-const APP_V = 22; // sw.js의 V와 같게
-const READ_V = 10; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const APP_V = 23; // sw.js의 V와 같게
+const READ_V = 11; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id, fine = false) { // fine: 문제없던 영수증. 다시 읽은 것이 더 못하면 되돌린다
   const r = receipt(id), was = fine ? structuredClone(r) : null; r.pending = true; r.checked = false;
@@ -178,7 +180,7 @@ function reread(id, fine = false) { // fine: 문제없던 영수증. 다시 읽�
       const px = pixels(c), found = detectCorners(px), far = Math.max(c.width, c.height) * 0.12;
       // 손으로 맞췄는지 기록하기 전 것은 예전 모서리와 많이 다르면 그대로 쓴다
       const keep = r.manual || ((r.readV || 1) < 3 && (!found.sure || r.sure) && found.corners.some((p, i) => Math.hypot(p.x - r.corners[i].x, p.y - r.corners[i].y) > far));
-      const corners = keep ? r.corners : found.corners, sure = keep ? r.sure : found.sure, cut = keep ? !!r.cut : found.cut, made = await scan(px, corners, found.papers), parts = made.parts;
+      const corners = keep ? r.corners : found.corners, sure = keep ? r.sure : found.sure, cut = keep ? !!r.cut : found.cut, made = await scan(px, corners, found.papers), parts = made.parts; if (!keep) r.hue = !!found.hue;
       if (receipt(id) !== r || r.rev !== rev) return;
       const next = { ...r, corners, sure, cut, parts, lay: made.lay, thumb: made.thumb };
       await db.putReceipt(next, { scan: made.jpeg, original: im.original });
@@ -193,12 +195,26 @@ function readQueue(id, was = null) {
     const r = receipt(id); if (!r) return;
     const rev = r.rev; let p = null;
     try {
-      const img = await db.get('images', id), read = (scan, parts = r.parts) => readParts(new Blob([scan], { type: 'image/jpeg' }), readScore, parts);
-      let reads = await read(img.scan);
-      const better = await trimScan(r, img, reads, read);
-      if (better) reads = await read(better);
-      const real = reads.filter((x) => isReceipt(x.words)); if (real.length) reads = real; // 글자 없는 물건은 영수증이 아니다
-      await fitScan(r, img, better || img.scan, reads);
+      const img = await db.get('images', id), read = (scan, parts = r.parts, quick = false) => readParts(new Blob([scan], { type: 'image/jpeg' }), readScore, parts, quick);
+      let pic = img.scan, reads;
+      const find = async (quick) => { // 글자가 있는 자리를 찾고, 다른 물건까지 잘렸으면 다시 자른다
+        reads = await read(pic, r.parts, quick);
+        const better = await trimScan(r, { ...img, scan: pic }, reads, (s, parts) => read(s, parts, quick));
+        if (better) { pic = better; reads = await read(pic, r.parts, quick); }
+        return reads.some((x) => isReceipt(x.words));
+      };
+      const real = (rs) => { const ok = rs.filter((x) => isReceipt(x.words)); return ok.length ? ok : rs; }; // 글자 없는 물건은 영수증이 아니다
+      // 얼마나 잘 읽었나: 금액의 앞뒤가 맞으면 2점, 날짜, 가게 이름, 카드 번호가 있으면 더 준다
+      const grade = (rs) => rs.reduce((n, x) => { const m = mergeReads(x.texts, dayOf(r.createdAt)); return n + Math.max(...x.texts.map(readScore)) + (m.guessed.includes('date') ? 0 : 0.5) + (m.merchant ? 0.2 : 0) + (cardOf(x.cardLines) ? 0.1 : 0); }, 0) / rs.length, FINE = 2.75;
+      if (!await find(true)) await find(false);
+      const parts = r.parts; reads = real(reads);
+      const fit = await fitScan(r, img, pic, reads);
+      if (grade(reads) < FINE) {
+        // 바닥을 빼고 편 그림을 제대로 읽는다. 그래도 금액이 안 맞으면 처음 그림도 끝까지 읽어 나은 쪽을 쓴다
+        const pick = (more) => { more = real(more); if (more.length >= reads.length && grade(more) >= grade(reads)) reads = more; };
+        if (fit) pick(await read(fit));
+        if (!fit || grade(reads) < 2) pick(await read(pic, parts));
+      }
       p = joinReceipts(reads.map((x) => ({ ...named(mergeReads(x.texts, dayOf(r.createdAt)), x.head), card: sameCard(cardOf(x.cardLines), S.receipts.filter((o) => o !== r).map((o) => o.card), x.maybe), text: x.texts.join('\n').slice(0, 8000) })));
       p.text = reads.flatMap((x) => x.texts).join('\n').slice(0, 8000);
     } catch (e) { console.error(e); }
@@ -225,7 +241,7 @@ async function trimScan(r, img, reads, read) {
   const rev = r.rev;
   try {
     let at = { corners: r.corners, lay: r.lay, parts: r.parts }, bw = img.scan, px = null, wide = false;
-    const photo = async () => (px ??= pixels(await canvasOf(img.original))), lost = reads.length === 1 && mergeReads(reads[0].texts, r.date).total === null, side = reads.length === 1 && cutSides(reads[0].words, lost); // 합계도 못 읽었으면 더 의심한다
+    const photo = async () => (px ??= pixels(await canvasOf(img.original))), lost = reads.length === 1 && r.hue || reads[0].texts.every((t) => { const x = parseReceipt(t, r.date); return x.total === null || x.guessed.includes('total'); }), side = reads.length === 1 && cutSides(reads[0].words, lost); // 합계도 못 읽었거나 색으로 찾은 자리면 더 의심한다
     if (side && !isDarkShot(await photo(), r.corners)) {
       const corners = unflatten(r.corners, r.lay, [side[0] ? -1.4 : 0, side[1] ? -0.5 : 0, side[2] ? 2.4 : 1, side[3] ? 1.5 : 1]), made = await scan(px, corners, []), more = await read(made.jpeg, []);
       if (count(more[0].words) > count(reads[0].words) * (lost ? 1.15 : 1)) { at = { corners, lay: made.lay, parts: [] }; bw = made.jpeg; reads = more; wide = true; }
@@ -248,19 +264,20 @@ async function trimScan(r, img, reads, read) {
 }
 /** 저장할 그림은 종이 테두리가 아니라 글자에 맞춰 자른다 */
 async function fitScan(r, img, bw, reads) {
-  if (r.manual || !r.lay) return;
+  if (r.manual || !r.lay) return null;
   const rev = r.rev;
   try {
-    const px = pixels(await canvasOf(img.original)); if (isDarkShot(px, r.corners)) return;
-    const t = fitText(toGray(pixels(await canvasOf(bw))), reads.map((x) => x.words)); if (!t) return;
-    const spot = (b) => unflatten(r.corners, r.lay, b), corners = spot(t.box), made = await scan(px, corners, t.papers.map(spot));
+    const px = pixels(await canvasOf(img.original)); if (isDarkShot(px, r.corners)) return null;
+    const t = fitText(toGray(pixels(await canvasOf(bw))), reads.map((x) => x.words)); if (!t) return null;
+    const spot = (b) => unflatten(r.corners, r.lay, b), corners = spot(t.box), made = await scan(px, corners, t.papers.map(spot), true);
     const out = (p) => p.x < px.width * 0.01 || p.y < px.height * 0.01 || p.x > px.width * 0.99 || p.y > px.height * 0.99;
-    if (receipt(r.id) !== r || r.rev !== rev) return;
+    if (receipt(r.id) !== r || r.rev !== rev) return null;
     const next = { corners, sure: true, cut: !!r.cut && corners.some(out), parts: made.parts, lay: made.lay, thumb: made.thumb };
     await db.putReceipt({ ...r, ...next }, { scan: made.jpeg, original: img.original });
     Object.assign(r, next);
     if (location.hash === `#/r/${r.id}`) showScan(r.id);
-  } catch (e) { console.error(e); }
+    return made.jpeg;
+  } catch (e) { console.error(e); return null; }
 }
 const count = (words) => words.filter((w) => w.conf >= 70 && /[a-z0-9]{2}/i.test(w.t)).length;
 function refresh(id) {
