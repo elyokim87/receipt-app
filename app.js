@@ -165,10 +165,11 @@ async function fromFile(file) {
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
 const named = (m, head) => ({ ...m, merchant: withHead(m.merchant, head) });
+const APP_V = 22; // sw.js의 V와 같게
 const READ_V = 10; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
-function reread(id) {
-  const r = receipt(id); r.pending = true; r.checked = false;
+function reread(id, fine = false) { // fine: 문제없던 영수증. 다시 읽은 것이 더 못하면 되돌린다
+  const r = receipt(id), was = fine ? structuredClone(r) : null; r.pending = true; r.checked = false;
   const rev = ++r.rev;
   chain = chain.then(async () => {
     if (receipt(id) !== r || r.rev !== rev) return;
@@ -185,9 +186,9 @@ function reread(id) {
       if (location.hash === `#/r/${id}`) showScan(id);
     } catch (e) { console.error(e); }
   });
-  readQueue(id);
+  readQueue(id, was);
 }
-function readQueue(id) {
+function readQueue(id, was = null) {
   chain = chain.then(async () => {
     const r = receipt(id); if (!r) return;
     const rev = r.rev; let p = null;
@@ -211,6 +212,8 @@ function readQueue(id) {
     } else if (r.total === null) r.guessed = ['total'];
     r.pending = false; r.readV = READ_V;
     if (p) { r.text = p.text; guessCat(r); }
+    if (was && (r.total !== was.total || needsCheck(r))) for (const k of ['subtotal', 'gst', 'pst', 'tip', 'total', 'date', 'guessed', 'printed', 'pair', 'sure']) r[k] = was[k];
+    if (was) for (const k of ['merchant', 'card']) r[k] ||= was[k];
     await save(r);
     refresh(id);
     if (p) await readMark(r);
@@ -558,7 +561,7 @@ function folderList() {
   app.innerHTML = `<section class="page"><header>${backBtn('cam', '처음으로')}<h1>폴더</h1><button class="text" data-act="edit">${editing ? '완료' : '편집'}</button><button class="text" data-act="newCat">새 카테고리</button></header>
     <input type="search" id="q" placeholder="메모, 가게, 금액, 카드 검색" aria-label="검색" value="${esc(query)}"><div id="list"></div>
     <div class="backup"><h2>백업</h2><p class="muted" style="margin:0 0 10px">사진은 이 폰에만 있어요. 앱을 지우면 같이 사라지니 가끔 백업해 주세요. ${S.lastBackup ? `마지막 백업: ${esc(new Date(S.lastBackup).toLocaleDateString('ko-KR'))}` : '아직 백업한 적이 없어요.'}</p>
-    <div class="row"><button class="btn sub" data-act="backup">백업 만들기</button><button class="btn sub" data-act="restore">백업 불러오기</button></div></div>
+    <div class="row"><button class="btn sub" data-act="backup">백업 만들기</button><button class="btn sub" data-act="restore">백업 불러오기</button></div><p class="muted" style="margin:14px 0 0">앱 버전 ${APP_V}</p></div>
     ${dock(`${folder(S.saveTo).name}에 찍기`)}</section>`;
   $('.dock [data-act=folders]').setAttribute('aria-current', 'page');
   drawList();
@@ -886,9 +889,23 @@ load().then(() => {
   fixNames();
   render();
   S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
-  S.receipts.filter((r) => !r.pending && !r.checked && (r.total === null || r.sum || needsCheck(r) || r.guessed.includes('date')) && (r.readV || 1) < READ_V).forEach((r) => reread(r.id));
+  // 확인을 누르지 않은 영수증은 새 방식으로 다시 읽는다. 문제없던 것은 최근 30장까지만
+  const old = S.receipts.filter((r) => !r.pending && !r.checked && (r.readV || 1) < READ_V), weak = (r) => r.total === null || r.sum || needsCheck(r) || r.guessed.includes('date');
+  const again = [...old.filter(weak), ...old.filter((r) => !weak(r)).sort(newest).slice(0, 30)]; again.forEach((r) => reread(r.id, !weak(r)));
+  if (again.length) toast(`새 버전으로 영수증 ${again.length}장을 다시 읽고 있어요`); else if (sessionStorage.fresh) toast('새 버전으로 바꿨어요');
+  sessionStorage.removeItem('fresh');
   fixScreens();
   fillOld();
   navigator.storage?.persist?.().catch(() => {});
 }).catch((e) => { console.error(e); app.innerHTML = '<p class="empty">저장소를 열 수 없어요. 개인정보 보호 모드라면 일반 모드로 열어 주세요.</p>'; });
-navigator.serviceWorker?.register('sw.js').catch(console.error);
+// 새 버전을 다 받으면 저절로 바꿔 끼운다. 찍거나 고치는 중이면 첫 화면이나 폴더 목록으로 돌아왔을 때
+const sw = navigator.serviceWorker; let renew = false, taking = 0;
+const renewNow = () => { if (renew && !dlg.open && !capturing && Date.now() - taking > 180000 && ['', '#/', '#/folders'].includes(location.hash) && !/INPUT|TEXTAREA/.test(document.activeElement?.tagName)) { renew = false; sessionStorage.fresh = 1; location.reload(); } };
+if (sw) {
+  let had = !!sw.controller; // 처음 설치할 때의 신호는 새 버전이 아니다
+  sw.addEventListener('controllerchange', () => { if (had) { renew = true; renewNow(); } had = true; });
+  sw.register('sw.js', { updateViaCache: 'none' }).then((g) => document.addEventListener('visibilitychange', () => { if (!document.hidden) { g.update().catch(() => {}); renewNow(); } })).catch(console.error);
+  addEventListener('hashchange', renewNow);
+  // 아이폰 카메라나 앨범을 열어 둔 동안 바꾸면 고른 사진을 잃는다
+  for (const s of ['#pick', '#shoot', '#restore']) { $(s).addEventListener('click', () => { taking = Date.now(); }); for (const e of ['change', 'cancel']) $(s).addEventListener(e, () => { taking = 0; }); }
+}
