@@ -1,7 +1,8 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
 import { NO_SHOP, mergeReads, joinReceipts, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, isItem, fillTaxes, noItems } from './lib/parse.js';
-import { isScreen, isDarkShot, detectCorners, flatten, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
+import { isScreen, isDarkShot, detectCorners, findPaper, flatten, unflatten, toGray, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
+import { isReceipt, trimTo } from './lib/trim.js';
 import { readText, readParts, readMarks } from './lib/ocr.js';
 import { CATS, catOf, classify, findMark, learned, isMall, merchantKey, breakdown, storeName } from './lib/category.js';
 import { exportBackup, importBackup } from './lib/backup.js';
@@ -131,7 +132,7 @@ async function capture(src, w, h) {
       id: uid(), folderId: S.saveTo, createdAt: now.getTime(), merchant: '', memo: '', card: '',
       date: dayOf(now),
       subtotal: null, gst: null, pst: null, tip: null, total: null,
-      guessed: [], edited: [], sure: found.sure, cut: found.cut, parts: made.parts, checked: false, pending: true, corners: found.corners.map((p) => ({ x: p.x * s, y: p.y * s })), thumb: made.thumb, rev: 0,
+      guessed: [], edited: [], sure: found.sure, cut: found.cut, parts: made.parts, lay: made.lay, checked: false, pending: true, corners: found.corners.map((p) => ({ x: p.x * s, y: p.y * s })), thumb: made.thumb, rev: 0,
     };
     await db.putReceipt(r, { scan: made.jpeg, original: await jpeg(keep, 0.82) });
     S.receipts.push(r);
@@ -151,7 +152,7 @@ async function scan(px, corners, papers = detectCorners(px).papers) {
   c.getContext('2d').putImageData(new ImageData(toRGBA(bw), bw.w, bw.h), 0, 0);
   const t = document.createElement('canvas'); t.width = 126; t.height = Math.max(1, Math.min(320, Math.round(126 * bw.h / bw.w)));
   t.getContext('2d').drawImage(c, 0, 0, bw.w, Math.min(bw.h, bw.w * t.height / t.width), 0, 0, t.width, t.height);
-  return { parts: bw.parts, jpeg: await jpeg(c, 0.8), thumb: t.toDataURL('image/jpeg', 0.7) };
+  return { parts: bw.parts, lay: bw.lay, jpeg: await jpeg(c, 0.8), thumb: t.toDataURL('image/jpeg', 0.7) };
 }
 async function fromFile(file) {
   const url = URL.createObjectURL(file), img = new Image();
@@ -163,7 +164,7 @@ async function fromFile(file) {
 
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
-const READ_V = 8; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const READ_V = 9; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id) {
   const r = receipt(id); r.pending = true; r.checked = false;
@@ -177,9 +178,9 @@ function reread(id) {
       const keep = r.manual || ((r.readV || 1) < 3 && (!found.sure || r.sure) && found.corners.some((p, i) => Math.hypot(p.x - r.corners[i].x, p.y - r.corners[i].y) > far));
       const corners = keep ? r.corners : found.corners, sure = keep ? r.sure : found.sure, cut = keep ? !!r.cut : found.cut, made = await scan(px, corners, found.papers), parts = made.parts;
       if (receipt(id) !== r || r.rev !== rev) return;
-      const next = { ...r, corners, sure, cut, parts, thumb: made.thumb };
+      const next = { ...r, corners, sure, cut, parts, lay: made.lay, thumb: made.thumb };
       await db.putReceipt(next, { scan: made.jpeg, original: im.original });
-      Object.assign(r, { corners, sure, cut, parts, thumb: next.thumb });
+      Object.assign(r, { corners, sure, cut, parts, lay: made.lay, thumb: next.thumb });
       if (location.hash === `#/r/${id}`) showScan(id);
     } catch (e) { console.error(e); }
   });
@@ -190,8 +191,11 @@ function readQueue(id) {
     const r = receipt(id); if (!r) return;
     const rev = r.rev; let p = null;
     try {
-      const img = await db.get('images', id);
-      const reads = await readParts(new Blob([img.scan], { type: 'image/jpeg' }), readScore, r.parts);
+      const img = await db.get('images', id), read = (scan) => readParts(new Blob([scan], { type: 'image/jpeg' }), readScore, r.parts);
+      let reads = await read(img.scan);
+      const better = await trimScan(r, img, reads);
+      if (better) reads = await read(better);
+      const real = reads.filter((x) => isReceipt(x.words)); if (real.length) reads = real; // 글자 없는 물건은 영수증이 아니다
       p = joinReceipts(reads.map((x) => ({ ...mergeReads(x.texts, dayOf(r.createdAt)), card: cardOf(x.cardLines), text: x.texts.join('\n').slice(0, 8000) })));
       p.text = reads.flatMap((x) => x.texts).join('\n').slice(0, 8000);
     } catch (e) { console.error(e); }
@@ -209,6 +213,28 @@ function readQueue(id) {
     refresh(id);
     if (p) await readMark(r);
   });
+}
+/** 영수증 말고 다른 물건까지 잘렸으면 글자가 있는 자리로 다시 자른다. 바꿨으면 새 흑백 그림을, 아니면 null */
+async function trimScan(r, img, reads) {
+  if (r.manual || !r.lay) return null;
+  const rev = r.rev;
+  try {
+    const bw = await canvasOf(img.scan), t = trimTo(toGray(pixels(bw)), reads.map((x) => x.words), r.parts);
+    if (!t) return null;
+    const px = pixels(await canvasOf(img.original)); if (isDarkShot(px, r.corners)) return null;
+    const spot = (b) => unflatten(r.corners, r.lay, b), has = (q, p, m) => q.every((a, i) => { const b = q[(i + 1) % 4], x = b.x - a.x, y = b.y - a.y; return (x * (p.y - a.y) - y * (p.x - a.x)) / (Math.hypot(x, y) || 1) > -m; });
+    // 그 자리 안에서 종이 끝을 다시 찾아보고, 글자를 다 품는 종이가 없으면 글자 둘레로 자른다
+    const zone = spot(t.box), slack = Math.hypot(zone[1].x - zone[0].x, zone[1].y - zone[0].y) * 0.05, near = findPaper(px, (pts) => pts.every((p) => has(zone, p, slack)));
+    const whole = near.sure && t.words.every((b) => near.papers.some((q) => spot(b).every((p) => has(q, p, slack * 0.4))));
+    const corners = whole ? near.corners : zone, made = await scan(px, corners, whole ? near.papers : t.papers.map(spot));
+    if (receipt(r.id) !== r || r.rev !== rev) return null;
+    const out = (p) => p.x < px.width * 0.01 || p.y < px.height * 0.01 || p.x > px.width * 0.99 || p.y > px.height * 0.99;
+    const next = { corners, sure: true, cut: !!r.cut && corners.some(out), parts: made.parts, lay: made.lay, thumb: made.thumb };
+    await db.putReceipt({ ...r, ...next }, { scan: made.jpeg, original: img.original });
+    Object.assign(r, next);
+    if (location.hash === `#/r/${r.id}`) showScan(r.id);
+    return made.jpeg;
+  } catch (e) { console.error(e); return null; }
 }
 function refresh(id) {
   if (location.hash === `#/r/${id}`) fillDetail(receipt(id));
