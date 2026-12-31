@@ -167,8 +167,8 @@ async function fromFile(file) {
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
 const named = (m, head) => ({ ...m, merchant: withHead(m.merchant, head) });
-const APP_V = 23; // sw.js의 V와 같게
-const READ_V = 11; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const APP_V = 24; // sw.js의 V와 같게
+const READ_V = 12; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id, fine = false) { // fine: 문제없던 영수증. 다시 읽은 것이 더 못하면 되돌린다
   const r = receipt(id), was = fine ? structuredClone(r) : null; r.pending = true; r.checked = false;
