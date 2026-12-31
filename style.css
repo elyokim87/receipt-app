@@ -156,3 +156,6 @@ dialog h2{margin:0 0 12px;font-size:19px}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 
 .peek{position:fixed;top:38%;z-index:1;opacity:0;pointer-events:none;overflow:hidden;text-align:center;font-weight:600;overflow-wrap:anywhere}
+/* 아이폰의 날짜 칸은 제 폭을 고집해 화면 밖으로 나간다 */
+input[type=date]{display:block;-webkit-appearance:none;appearance:none;min-width:0;max-width:100%}
+input[type=date]::-webkit-date-and-time-value{text-align:left;margin:0}

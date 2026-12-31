@@ -1,8 +1,8 @@
 import * as db from './lib/db.js';
 import * as F from './lib/folders.js';
-import { NO_SHOP, mergeReads, joinReceipts, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, isItem, fillTaxes, noItems } from './lib/parse.js';
+import { NO_SHOP, sameCard, withHead, mergeReads, joinReceipts, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, isItem, fillTaxes, noItems } from './lib/parse.js';
 import { isScreen, isDarkShot, detectCorners, findPaper, flatten, unflatten, toGray, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
-import { isReceipt, trimTo } from './lib/trim.js';
+import { cutSides, fitText, isReceipt, trimTo } from './lib/trim.js';
 import { readText, readParts, readMarks } from './lib/ocr.js';
 import { CATS, catOf, classify, findMark, learned, isMall, merchantKey, breakdown, storeName } from './lib/category.js';
 import { exportBackup, importBackup } from './lib/backup.js';
@@ -164,7 +164,8 @@ async function fromFile(file) {
 
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
-const READ_V = 9; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const named = (m, head) => ({ ...m, merchant: withHead(m.merchant, head) });
+const READ_V = 10; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id) {
   const r = receipt(id); r.pending = true; r.checked = false;
@@ -191,12 +192,13 @@ function readQueue(id) {
     const r = receipt(id); if (!r) return;
     const rev = r.rev; let p = null;
     try {
-      const img = await db.get('images', id), read = (scan) => readParts(new Blob([scan], { type: 'image/jpeg' }), readScore, r.parts);
+      const img = await db.get('images', id), read = (scan, parts = r.parts) => readParts(new Blob([scan], { type: 'image/jpeg' }), readScore, parts);
       let reads = await read(img.scan);
-      const better = await trimScan(r, img, reads);
+      const better = await trimScan(r, img, reads, read);
       if (better) reads = await read(better);
       const real = reads.filter((x) => isReceipt(x.words)); if (real.length) reads = real; // 글자 없는 물건은 영수증이 아니다
-      p = joinReceipts(reads.map((x) => ({ ...mergeReads(x.texts, dayOf(r.createdAt)), card: cardOf(x.cardLines), text: x.texts.join('\n').slice(0, 8000) })));
+      await fitScan(r, img, better || img.scan, reads);
+      p = joinReceipts(reads.map((x) => ({ ...named(mergeReads(x.texts, dayOf(r.createdAt)), x.head), card: sameCard(cardOf(x.cardLines), S.receipts.filter((o) => o !== r).map((o) => o.card), x.maybe), text: x.texts.join('\n').slice(0, 8000) })));
       p.text = reads.flatMap((x) => x.texts).join('\n').slice(0, 8000);
     } catch (e) { console.error(e); }
     // 그 사이 지웠거나 모서리를 다시 잡았으면 버린다
@@ -214,15 +216,20 @@ function readQueue(id) {
     if (p) await readMark(r);
   });
 }
-/** 영수증 말고 다른 물건까지 잘렸으면 글자가 있는 자리로 다시 자른다. 바꿨으면 새 흑백 그림을, 아니면 null */
-async function trimScan(r, img, reads) {
+/** 다른 물건까지 잘렸거나 글자가 잘려 나갔으면 글자가 있는 자리로 다시 자른다. 바꿨으면 새 흑백 그림을, 아니면 null */
+async function trimScan(r, img, reads, read) {
   if (r.manual || !r.lay) return null;
   const rev = r.rev;
   try {
-    const bw = await canvasOf(img.scan), t = trimTo(toGray(pixels(bw)), reads.map((x) => x.words), r.parts);
-    if (!t) return null;
-    const px = pixels(await canvasOf(img.original)); if (isDarkShot(px, r.corners)) return null;
-    const spot = (b) => unflatten(r.corners, r.lay, b), has = (q, p, m) => q.every((a, i) => { const b = q[(i + 1) % 4], x = b.x - a.x, y = b.y - a.y; return (x * (p.y - a.y) - y * (p.x - a.x)) / (Math.hypot(x, y) || 1) > -m; });
+    let at = { corners: r.corners, lay: r.lay, parts: r.parts }, bw = img.scan, px = null, wide = false;
+    const photo = async () => (px ??= pixels(await canvasOf(img.original))), lost = reads.length === 1 && mergeReads(reads[0].texts, r.date).total === null, side = reads.length === 1 && cutSides(reads[0].words, lost); // 합계도 못 읽었으면 더 의심한다
+    if (side && !isDarkShot(await photo(), r.corners)) {
+      const corners = unflatten(r.corners, r.lay, [side[0] ? -1.4 : 0, side[1] ? -0.5 : 0, side[2] ? 2.4 : 1, side[3] ? 1.5 : 1]), made = await scan(px, corners, []), more = await read(made.jpeg, []);
+      if (count(more[0].words) > count(reads[0].words) * (lost ? 1.15 : 1)) { at = { corners, lay: made.lay, parts: [] }; bw = made.jpeg; reads = more; wide = true; }
+    }
+    const t = trimTo(toGray(pixels(await canvasOf(bw))), reads.map((x) => x.words), at.parts, wide);
+    if (!t || isDarkShot(await photo(), r.corners)) return null;
+    const spot = (b) => unflatten(at.corners, at.lay, b), has = (q, p, m) => q.every((a, i) => { const b = q[(i + 1) % 4], x = b.x - a.x, y = b.y - a.y; return (x * (p.y - a.y) - y * (p.x - a.x)) / (Math.hypot(x, y) || 1) > -m; });
     // 그 자리 안에서 종이 끝을 다시 찾아보고, 글자를 다 품는 종이가 없으면 글자 둘레로 자른다
     const zone = spot(t.box), slack = Math.hypot(zone[1].x - zone[0].x, zone[1].y - zone[0].y) * 0.05, near = findPaper(px, (pts) => pts.every((p) => has(zone, p, slack)));
     const whole = near.sure && t.words.every((b) => near.papers.some((q) => spot(b).every((p) => has(q, p, slack * 0.4))));
@@ -236,6 +243,23 @@ async function trimScan(r, img, reads) {
     return made.jpeg;
   } catch (e) { console.error(e); return null; }
 }
+/** 저장할 그림은 종이 테두리가 아니라 글자에 맞춰 자른다 */
+async function fitScan(r, img, bw, reads) {
+  if (r.manual || !r.lay) return;
+  const rev = r.rev;
+  try {
+    const px = pixels(await canvasOf(img.original)); if (isDarkShot(px, r.corners)) return;
+    const t = fitText(toGray(pixels(await canvasOf(bw))), reads.map((x) => x.words)); if (!t) return;
+    const spot = (b) => unflatten(r.corners, r.lay, b), corners = spot(t.box), made = await scan(px, corners, t.papers.map(spot));
+    const out = (p) => p.x < px.width * 0.01 || p.y < px.height * 0.01 || p.x > px.width * 0.99 || p.y > px.height * 0.99;
+    if (receipt(r.id) !== r || r.rev !== rev) return;
+    const next = { corners, sure: true, cut: !!r.cut && corners.some(out), parts: made.parts, lay: made.lay, thumb: made.thumb };
+    await db.putReceipt({ ...r, ...next }, { scan: made.jpeg, original: img.original });
+    Object.assign(r, next);
+    if (location.hash === `#/r/${r.id}`) showScan(r.id);
+  } catch (e) { console.error(e); }
+}
+const count = (words) => words.filter((w) => w.conf >= 70 && /[a-z0-9]{2}/i.test(w.t)).length;
 function refresh(id) {
   if (location.hash === `#/r/${id}`) fillDetail(receipt(id));
   else if ($('#recent')) drawHome();
