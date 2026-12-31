@@ -1,5 +1,5 @@
 // 앱 파일을 폰에 저장해 두고 인터넷 없이 연다. 파일을 고치면 버전을 올린다.
-const V = 'receipts-v24'; // app.js의 APP_V와 같게
+const V = 'receipts-v25'; // app.js의 APP_V와 같게
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icons/180.png', 'icons/512.png',
   'lib/backup.js', 'lib/bend.js', 'lib/cardline.js', 'lib/category.js', 'lib/clean.js', 'lib/db.js', 'lib/folders.js', 'lib/ocr.js', 'lib/parse.js', 'lib/pdf.js', 'lib/scan.js', 'lib/share.js', 'lib/trim.js', 'lib/zip.js',
   'vendor/tesseract.esm.min.js', 'vendor/worker.min.js', 'vendor/tesseract-core-simd-lstm.wasm.js', 'vendor/eng.traineddata.gz'];

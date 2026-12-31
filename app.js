@@ -167,11 +167,11 @@ async function fromFile(file) {
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
 const named = (m, head) => ({ ...m, merchant: withHead(m.merchant, head) });
-const APP_V = 24; // sw.js의 V와 같게
-const READ_V = 12; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const APP_V = 25; // sw.js의 V와 같게
+const READ_V = 13; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
-function reread(id, fine = false) { // fine: 문제없던 영수증. 다시 읽은 것이 더 못하면 되돌린다
-  const r = receipt(id), was = fine ? structuredClone(r) : null; r.pending = true; r.checked = false;
+function reread(id) {
+  const r = receipt(id); r.pending = true; r.checked = false;
   const rev = ++r.rev;
   chain = chain.then(async () => {
     if (receipt(id) !== r || r.rev !== rev) return;
@@ -188,9 +188,9 @@ function reread(id, fine = false) { // fine: 문제없던 영수증. 다시 읽�
       if (location.hash === `#/r/${id}`) showScan(id);
     } catch (e) { console.error(e); }
   });
-  readQueue(id, was);
+  readQueue(id);
 }
-function readQueue(id, was = null) {
+function readQueue(id) {
   chain = chain.then(async () => {
     const r = receipt(id); if (!r) return;
     const rev = r.rev; let p = null;
@@ -228,8 +228,6 @@ function readQueue(id, was = null) {
     } else if (r.total === null) r.guessed = ['total'];
     r.pending = false; r.readV = READ_V;
     if (p) { r.text = p.text; guessCat(r); }
-    if (was && (r.total !== was.total || needsCheck(r))) for (const k of ['subtotal', 'gst', 'pst', 'tip', 'total', 'date', 'guessed', 'printed', 'pair', 'sure']) r[k] = was[k];
-    if (was) for (const k of ['merchant', 'card']) r[k] ||= was[k];
     await save(r);
     refresh(id);
     if (p) await readMark(r);
@@ -244,7 +242,7 @@ async function trimScan(r, img, reads, read) {
     const photo = async () => (px ??= pixels(await canvasOf(img.original))), lost = reads.length === 1 && r.hue || reads[0].texts.every((t) => { const x = parseReceipt(t, r.date); return x.total === null || x.guessed.includes('total'); }), side = reads.length === 1 && cutSides(reads[0].words, lost); // 합계도 못 읽었거나 색으로 찾은 자리면 더 의심한다
     if (side && !isDarkShot(await photo(), r.corners)) {
       const corners = unflatten(r.corners, r.lay, [side[0] ? -1.4 : 0, side[1] ? -0.5 : 0, side[2] ? 2.4 : 1, side[3] ? 1.5 : 1]), made = await scan(px, corners, []), more = await read(made.jpeg, []);
-      if (count(more[0].words) > count(reads[0].words) * (lost ? 1.15 : 1)) { at = { corners, lay: made.lay, parts: [] }; bw = made.jpeg; reads = more; wide = true; }
+      if (count(more[0].words) > count(reads[0].words) * (lost ? 1.15 : 1) || prices(more[0].words) > prices(reads[0].words) + 1) { at = { corners, lay: made.lay, parts: [] }; bw = made.jpeg; reads = more; wide = true; }
     }
     const t = trimTo(toGray(pixels(await canvasOf(bw))), reads.map((x) => x.words), at.parts, wide);
     if (!t || isDarkShot(await photo(), r.corners)) return null;
@@ -269,7 +267,7 @@ async function fitScan(r, img, bw, reads) {
   try {
     const px = pixels(await canvasOf(img.original)); if (isDarkShot(px, r.corners)) return null;
     const t = fitText(toGray(pixels(await canvasOf(bw))), reads.map((x) => x.words)); if (!t) return null;
-    const spot = (b) => unflatten(r.corners, r.lay, b), corners = spot(t.box), made = await scan(px, corners, t.papers.map(spot), true);
+    const spot = (b) => unflatten(r.corners, r.lay, b, t.lean), corners = spot(t.box), made = await scan(px, corners, t.papers.map(spot), true);
     const out = (p) => p.x < px.width * 0.01 || p.y < px.height * 0.01 || p.x > px.width * 0.99 || p.y > px.height * 0.99;
     if (receipt(r.id) !== r || r.rev !== rev) return null;
     const next = { corners, sure: true, cut: !!r.cut && corners.some(out), parts: made.parts, lay: made.lay, thumb: made.thumb };
@@ -279,6 +277,7 @@ async function fitScan(r, img, bw, reads) {
     return made.jpeg;
   } catch (e) { console.error(e); return null; }
 }
+const prices = (words) => words.filter((w) => w.conf >= 50 && /\d[.,]\d\d(?!\d)/.test(w.t)).length; // 온전히 읽힌 금액의 수. 잘린 금액($35.)은 세지 않는다
 const count = (words) => words.filter((w) => w.conf >= 70 && /[a-z0-9]{2}/i.test(w.t)).length;
 function refresh(id) {
   if (location.hash === `#/r/${id}`) fillDetail(receipt(id));
@@ -906,9 +905,8 @@ load().then(() => {
   fixNames();
   render();
   S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
-  // 확인을 누르지 않은 영수증은 새 방식으로 다시 읽는다. 문제없던 것은 최근 30장까지만
-  const old = S.receipts.filter((r) => !r.pending && !r.checked && (r.readV || 1) < READ_V), weak = (r) => r.total === null || r.sum || needsCheck(r) || r.guessed.includes('date');
-  const again = [...old.filter(weak), ...old.filter((r) => !weak(r)).sort(newest).slice(0, 30)]; again.forEach((r) => reread(r.id, !weak(r)));
+  // 새 방식으로 다시 읽는 것은 합계를 못 읽었거나 확인 표시가 남은 영수증뿐이다. 이미 다 된 영수증은 건드리지 않는다
+  const again = S.receipts.filter((r) => !r.pending && !r.checked && (r.readV || 1) < READ_V && (r.total === null || r.sum || needsCheck(r) || r.guessed.includes('date'))); again.forEach((r) => reread(r.id));
   if (again.length) toast(`새 버전으로 영수증 ${again.length}장을 다시 읽고 있어요`); else if (sessionStorage.fresh) toast('새 버전으로 바꿨어요');
   sessionStorage.removeItem('fresh');
   fixScreens();
