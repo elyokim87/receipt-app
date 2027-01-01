@@ -3,6 +3,7 @@ import * as F from './lib/folders.js';
 import { parseReceipt, NO_SHOP, sameCard, withHead, mergeReads, joinReceipts, readScore, cardOf, isBalanced, sumOf, settleTotal, differsFromPrinted, isJunk, isItem, fillTaxes, noItems } from './lib/parse.js';
 import { isScreen, isDarkShot, detectCorners, findPaper, flatten, unflatten, toGray, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
 import { bendOf, unbend } from './lib/bend.js';
+import { parseAlert } from './lib/alert.js';
 import { cutSides, fitText, isReceipt, trimTo } from './lib/trim.js';
 import { readText, readParts, readMarks } from './lib/ocr.js';
 import { CATS, catOf, classify, findMark, learned, isMall, merchantKey, breakdown, storeName } from './lib/category.js';
@@ -166,9 +167,9 @@ async function fromFile(file) {
 
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
-const named = (m, head) => ({ ...m, merchant: withHead(m.merchant, head) });
-const APP_V = 25; // sw.js의 V와 같게
-const READ_V = 13; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const named = (m, head) => (m.alert ? m : { ...m, merchant: withHead(m.merchant, head) });
+const APP_V = 26; // sw.js의 V와 같게
+const READ_V = 14; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id) {
   const r = receipt(id); r.pending = true; r.checked = false;
@@ -215,7 +216,7 @@ function readQueue(id) {
         if (fit) pick(await read(fit));
         if (!fit || grade(reads) < 2) pick(await read(pic, parts));
       }
-      p = joinReceipts(reads.map((x) => ({ ...named(mergeReads(x.texts, dayOf(r.createdAt)), x.head), card: sameCard(cardOf(x.cardLines), S.receipts.filter((o) => o !== r).map((o) => o.card), x.maybe), text: x.texts.join('\n').slice(0, 8000) })));
+      p = joinReceipts(reads.map((x) => ({ m: named(mergeReads(x.texts, dayOf(r.createdAt)), x.head), x })).map(({ m, x }) => ({ ...m, card: (m.alert && m.card) || sameCard(cardOf(x.cardLines), S.receipts.filter((o) => o !== r).map((o) => o.card), x.maybe), text: x.texts.join('\n').slice(0, 8000) })));
       p.text = reads.flatMap((x) => x.texts).join('\n').slice(0, 8000);
     } catch (e) { console.error(e); }
     // 그 사이 지웠거나 모서리를 다시 잡았으면 버린다
@@ -292,7 +293,7 @@ function guessCat(r, mark = '') {
   const c = classify(r.text || '', r), shop = classify(noItems(r.text || ''), r).brand; // 상품 이름 속의 상표는 가게가 아니다
   // 쇼핑몰 이름만 찍혀 있거나 종이에 상표가 깔려 있으면 상표를 가게 이름으로 쓴다
   if (shop && !r.edited.includes('merchant') && (mark || !r.merchant || isMall(r.merchant))) r.merchant = shop.toUpperCase();
-  if (!r.edited.includes('merchant')) r.merchant = storeName(noItems(r.text || ''), r.merchant);
+  if (!r.edited.includes('merchant') && !parseAlert(r.text || '', r.date)) r.merchant = storeName(noItems(r.text || ''), r.merchant);
   if (!r.edited.includes('cat')) r.cat = learned(S.receipts, r.merchant) || c.cat;
 }
 const canvasOf = async (buf) => {
@@ -320,7 +321,7 @@ async function readMark(r) {
 /** 이미 찍은 영수증의 뭉개진 가게 이름을 저장해 둔 글자로 바로잡는다. 직접 고친 이름과 금액은 건드리지 않는다. */
 function fixNames() {
   for (const r of S.receipts) {
-    if (r.pending || !r.text || r.edited.includes('merchant')) continue;
+    if (r.pending || !r.text || r.edited.includes('merchant') || parseAlert(r.text, r.date)) continue;
     const name = storeName(r.text, r.merchant), next = isJunk(name) || (name === r.merchant && isItem(r.text, name)) ? '' : name;
     if (next === r.merchant) continue;
     r.merchant = next; guessCat(r); save(r);
@@ -906,7 +907,7 @@ load().then(() => {
   render();
   S.receipts.filter((r) => r.pending).forEach((r) => readQueue(r.id));
   // 새 방식으로 다시 읽는 것은 합계를 못 읽었거나 확인 표시가 남은 영수증뿐이다. 이미 다 된 영수증은 건드리지 않는다
-  const again = S.receipts.filter((r) => !r.pending && !r.checked && (r.readV || 1) < READ_V && (r.total === null || r.sum || needsCheck(r) || r.guessed.includes('date'))); again.forEach((r) => reread(r.id));
+  const again = S.receipts.filter((r) => !r.pending && (r.readV || 1) < READ_V && ((r.total === null && !r.edited.includes('total')) || !r.checked && (r.sum || needsCheck(r) || r.guessed.includes('date')))); again.forEach((r) => reread(r.id));
   if (again.length) toast(`새 버전으로 영수증 ${again.length}장을 다시 읽고 있어요`); else if (sessionStorage.fresh) toast('새 버전으로 바꿨어요');
   sessionStorage.removeItem('fresh');
   fixScreens();
