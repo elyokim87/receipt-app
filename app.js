@@ -4,7 +4,7 @@ import { parseReceipt, NO_SHOP, sameCard, withHead, mergeReads, joinReceipts, re
 import { isScreen, isDarkShot, detectCorners, findPaper, flatten, unflatten, toGray, toRGBA, fullCorners, faintMarks } from './lib/scan.js';
 import { bendOf, unbend } from './lib/bend.js';
 import { parseAlert } from './lib/alert.js';
-import { cutSides, fitText, isReceipt, trimTo } from './lib/trim.js';
+import { cutSides, fitText, isReceipt, keepPaper, trimTo } from './lib/trim.js';
 import { readText, readParts, readMarks } from './lib/ocr.js';
 import { CATS, catOf, classify, findMark, learned, isMall, merchantKey, breakdown, storeName } from './lib/category.js';
 import { exportBackup, importBackup } from './lib/backup.js';
@@ -168,8 +168,8 @@ async function fromFile(file) {
 /* ---------- 금액 읽기: 한 장씩 차례로 ---------- */
 let chain = Promise.resolve();
 const named = (m, head) => (m.alert ? m : { ...m, merchant: withHead(m.merchant, head) });
-const APP_V = 26; // sw.js의 V와 같게
-const READ_V = 14; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
+const APP_V = 27; // sw.js의 V와 같게
+const READ_V = 15; // 읽는 방식이 좋아지면 올린다. 확인이 필요했던 영수증을 자동으로 다시 읽는다
 /** 원본에서 모서리와 흑백을 다시 만들고 금액을 다시 읽는다. 손으로 맞춘 모서리와 직접 고친 값은 그대로 둔다. */
 function reread(id) {
   const r = receipt(id); r.pending = true; r.checked = false;
@@ -249,6 +249,7 @@ async function trimScan(r, img, reads, read) {
     if (!t || isDarkShot(await photo(), r.corners)) return null;
     const spot = (b) => unflatten(at.corners, at.lay, b), has = (q, p, m) => q.every((a, i) => { const b = q[(i + 1) % 4], x = b.x - a.x, y = b.y - a.y; return (x * (p.y - a.y) - y * (p.x - a.x)) / (Math.hypot(x, y) || 1) > -m; });
     // 그 자리 안에서 종이 끝을 다시 찾아보고, 글자를 다 품는 종이가 없으면 글자 둘레로 자른다
+    if (reads.filter((x) => isReceipt(x.words)).length === 1) { const was = t.box; t.box = keepPaper(px, spot, was, t.text); if (was.some((v, i) => v !== t.box[i])) t.papers = [[t.box[0], t.papers[0][1], t.box[2], t.papers[0][3]]]; }
     const zone = spot(t.box), slack = Math.hypot(zone[1].x - zone[0].x, zone[1].y - zone[0].y) * 0.05, near = findPaper(px, (pts) => pts.every((p) => has(zone, p, slack)));
     const whole = near.sure && t.words.every((b) => near.papers.some((q) => spot(b).every((p) => has(q, p, slack * 0.4))));
     const corners = whole ? near.corners : zone, made = await scan(px, corners, whole ? near.papers : t.papers.map(spot));
